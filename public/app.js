@@ -90,7 +90,46 @@ const whenLabel = (k) => (k === null ? 'Someday' : k === todayKey() ? 'Today' : 
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); }));
 const nowIso = () => new Date().toISOString();
 
+/* Undo/redo: each put/delete records the prior task snapshot (or null if it didn't exist).
+   Applying undo/redo goes through the same put/removeTask path, so changes flush to Blob. */
+const HIST_MAX = 40;
+const hist = { undo: [], redo: [], mute: false };
+const cloneTask = (t) => (t ? { ...t } : null);
+function pushHist(entries) {
+  if (hist.mute || !entries.length) return;
+  hist.undo.push(entries);
+  if (hist.undo.length > HIST_MAX) hist.undo.shift();
+  hist.redo.length = 0;
+}
+function applyHist(stack, other) {
+  const step = stack.pop();
+  if (!step) return false;
+  const inverse = step.map(({ id }) => ({ id, before: cloneTask(S.tasks[id]) }));
+  hist.mute = true;
+  try {
+    for (const { id, before } of step) {
+      if (before) put({ ...before });
+      else removeTask(id);
+    }
+  } finally { hist.mute = false; }
+  other.push(inverse);
+  if (other.length > HIST_MAX) other.shift();
+  return true;
+}
+const undoOnce = () => applyHist(hist.undo, hist.redo);
+const redoOnce = () => applyHist(hist.redo, hist.undo);
+const isTextField = (el) => {
+  if (!el) return false;
+  if (el.isContentEditable) return true;
+  const tag = (el.tagName || '').toLowerCase();
+  if (tag === 'textarea') return true;
+  if (tag !== 'input') return false;
+  const type = (el.type || 'text').toLowerCase();
+  return !['button', 'checkbox', 'radio', 'submit', 'reset', 'file', 'color', 'date', 'datetime-local', 'time', 'range', 'hidden'].includes(type);
+};
+
 function put(task) {
+  if (!hist.mute) pushHist([{ id: task.id, before: cloneTask(S.tasks[task.id]) }]);
   task.updated_at = nowIso();
   S.tasks[task.id] = task;
   S.queue = S.queue.filter((q) => !(q.t === 'put' && q.task.id === task.id));
@@ -107,6 +146,7 @@ function addTask(title, date, list = 'personal', high = false) {
 function removeTask(id) {
   const t = S.tasks[id];
   if (!t) return;
+  if (!hist.mute) pushHist([{ id, before: cloneTask(t) }]);
   delete S.tasks[id];
   S.queue = S.queue.filter((q) => !(q.t === 'put' && q.task.id === id));
   S.queue.push({ t: 'del', id });
@@ -1025,6 +1065,19 @@ $('#micBtn').addEventListener('click', () => startVoice());
 }
 
 /* ───────────── keyboard ───────────── */
+// Cmd/Ctrl+Z undo (and redo) for task actions. Skip when typing in an input so native text undo works.
+addEventListener('keydown', (e) => {
+  const mod = e.metaKey || e.ctrlKey;
+  if (!mod || e.altKey) return;
+  const k = (e.key || '').toLowerCase();
+  const wantUndo = k === 'z' && !e.shiftKey;
+  const wantRedo = (k === 'z' && e.shiftKey) || (k === 'y' && e.ctrlKey && !e.metaKey);
+  if (!wantUndo && !wantRedo) return;
+  if (isTextField(e.target)) return;
+  e.preventDefault();
+  if (wantUndo) { if (undoOnce()) toast('Undone', { ms: 1400 }); }
+  else if (redoOnce()) toast('Redone', { ms: 1400 });
+});
 addEventListener('keydown', (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   const tag = (e.target.tagName || '').toLowerCase();
