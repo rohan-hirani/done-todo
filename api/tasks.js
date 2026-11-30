@@ -84,6 +84,9 @@ module.exports = async (req, res) => {
           rollovers: f.rollovers ?? (old ? old.rollovers || 0 : 0), position: f.position ?? Date.now(), created_at: (upsert && validIso(b.created_at)) || (old && old.created_at) || now,
           updated_at: stamp, source: f.source || (old && old.source) || (upsert ? 'app' : 'api'),
         };
+        // Keep archived_at if the client or an older record already has it (archive membership is still derived from done_at).
+        const archivedAt = validIso(b.archived_at) || (old && validIso(old.archived_at));
+        if (archivedAt) t.archived_at = archivedAt;
         data.tasks[tid] = t;
         return t;
       });

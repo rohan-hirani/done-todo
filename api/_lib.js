@@ -122,6 +122,10 @@ function normalize(data) {
     if (!ids.has(t.list)) { t.list = 'personal'; changed = true; }   // backfill: pre-lists tasks / deleted lists -> Personal
     if (t.priority !== 'high' && t.priority !== 'normal') { t.priority = t.pinned ? 'high' : 'normal'; changed = true; }   // migrate Top-3 stars to high priority
     if (t.pinned !== (t.priority === 'high')) { t.pinned = t.priority === 'high'; changed = true; }   // keep legacy mirror in sync
+    // Timestamps: created_at (create) + done_at (complete). Never invent dates — UUID v4 ids encode no time.
+    // Ensure done_at key exists (null when open) so every task has a stable shape; leave missing created_at alone.
+    if (!('done_at' in t)) { t.done_at = null; changed = true; }
+    // Preserve archived_at if a future/legacy writer set it; archive UI still derives membership from done_at.
     // No auto-rollover: `date` is a due date and stays put; past-due open tasks show as Overdue.
   }
   return changed;

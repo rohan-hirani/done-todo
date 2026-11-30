@@ -295,11 +295,22 @@ function render() {
   if (archDlg && archDlg.open) renderArchSheet();
 }
 
+// Archive date labels in America/New_York: "Created Nov 24 · Done Nov 28" (year only when not current NY year).
+const nyYearFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric' });
+const nyMonthDayFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric' });
+const nyMonthDayYearFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', year: 'numeric' });
+function fmtArchDay(iso) {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (isNaN(d)) return null;
+  const y = nyYearFmt.format(d), nowY = nyYearFmt.format(new Date());
+  return (y === nowY ? nyMonthDayFmt : nyMonthDayYearFmt).format(d);
+}
 const archDate = (t) => {
-  if (!t.done_at) return '';
-  const d = new Date(t.done_at), k = keyOf(d), today = todayKey();
-  const day = k === today ? 'Today' : k === addDays(today, -1) ? 'Yesterday' : d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', ...(k.slice(0, 4) !== today.slice(0, 4) ? { year: 'numeric' } : {}) });
-  return `${day} · ${d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}`;
+  const created = fmtArchDay(t.created_at), done = fmtArchDay(t.done_at);
+  const a = created ? `Created ${created}` : 'Created unknown';
+  const b = done ? `Done ${done}` : 'Done unknown';
+  return `${a} · ${b}`;
 };
 function archItem(t, key) {
   const li = document.createElement('li');
@@ -318,7 +329,7 @@ function renderArchive(sec, key) {
   btn.setAttribute('aria-expanded', String(open));
   ul.hidden = !open;
   if (!open) { if (ul.firstChild) ul.textContent = ''; return; }
-  const sig = done.map((t) => t.id + t.done_at + t.title).join('|');
+  const sig = done.map((t) => t.id + (t.created_at || '') + (t.done_at || '') + t.title).join('|');
   if (ul.dataset.sig === sig) return;
   ul.dataset.sig = sig;
   ul.textContent = '';
@@ -334,7 +345,7 @@ function renderArchSheet() {
   archDlg.style.setProperty('--lc', listColor(key));
   $('#asName').textContent = `${listName(key)} archive`;
   $('#asSub').textContent = done.length ? `${done.length} finished task${done.length === 1 ? '' : 's'}, newest first` : '';
-  const sig = key + '#' + done.map((t) => t.id + t.done_at + t.title).join('|');
+  const sig = key + '#' + done.map((t) => t.id + (t.created_at || '') + (t.done_at || '') + t.title).join('|');
   if (ul.dataset.sig === sig) return;
   ul.dataset.sig = sig;
   ul.textContent = '';

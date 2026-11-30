@@ -360,7 +360,7 @@ html.needs-auth #gate{display:flex}
 .arch-item .check .tick{stroke-dashoffset:0}
 .arch-body{flex:1;min-width:0;padding:11px 0 9px;display:flex;flex-direction:column;gap:2px}
 .arch-item .title{cursor:default;font-size:15.5px;color:var(--muted);background-size:100% 1.6px}
-.arch-item time{font-size:12.5px;font-weight:650;color:var(--muted);opacity:.85}
+.arch-item time{font-size:12.5px;font-weight:650;color:var(--muted);opacity:.85;line-height:1.35}
 .arch-item.leaving{opacity:0;transform:translateX(12px)}
 .arch-item.leaving .check .fill{transform:scale(0)}
 .arch-item.leaving .check .tick{stroke-dashoffset:22}
