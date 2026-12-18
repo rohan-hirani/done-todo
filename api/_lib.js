@@ -2,15 +2,21 @@ const crypto = require('crypto');
 
 const TZ = () => process.env.APP_TZ || 'America/New_York';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SECRET = () => process.env.DONE_SECRET || 'dev-only-secret';
 
 function sha(s) { return crypto.createHash('sha256').update(String(s)).digest(); }
 
-// ── password gate ────────────────────────────────────────────────────────────
-// Password (case-insensitive) is set via APP_PASSCODE. Browsers get a 1-year httpOnly cookie holding
-// HMAC(DONE_SECRET, password); scripts/assistant may send the header "x-passcode" instead.
+// ── password gate (legacy single-passcode + multi-user accounts) ─────────────
+// Legacy: APP_PASSCODE (case-insensitive). Browsers get a signed httpOnly cookie;
+// scripts/assistant may send the header "x-passcode" instead (always the legacy store).
+// Accounts: username + scrypt password hash in done/accounts.json; each user gets
+ // done/users/<username>/tasks.json. Cookie payload identifies the account.
 const PASSWORD = () => String(process.env.APP_PASSCODE || 'rohan').trim().toLowerCase();
 const COOKIE = 'done_auth';
-function token() { return crypto.createHmac('sha256', process.env.DONE_SECRET || 'dev-only-secret').update('done-v1:' + PASSWORD()).digest('hex'); }
+const LEGACY_USER = 'legacy';
+const USER_RE = /^[a-z][a-z0-9_-]{2,31}$/;
+const RESERVED = new Set(['legacy', 'accounts', 'admin', 'root', 'api', 'done', 'system', 'null', 'undefined']);
+function legacyToken() { return crypto.createHmac('sha256', SECRET()).update('done-v1:' + PASSWORD()).digest('hex'); }
 function eq(a, b) { return crypto.timingSafeEqual(sha(a), sha(b)); }
 const passwordOk = (p) => eq(String(p == null ? '' : p).trim().toLowerCase(), PASSWORD());
 
@@ -22,16 +28,83 @@ function passcodeFrom(req) {
 }
 function cookieFrom(req) {
   const m = String(req.headers.cookie || '').match(new RegExp('(?:^|;\\s*)' + COOKIE + '=([^;]+)'));
-  return m ? m[1] : '';
+  return m ? decodeURIComponent(m[1]) : '';
 }
-function authed(req) {
+function cookieSecure(req) {
+  if (process.env.DONE_DEV) return false;
+  const proto = String(req && (req.headers['x-forwarded-proto'] || '') || '').split(',')[0].trim();
+  return proto === 'https' || !proto;
+}
+function cookieAttrs(req, maxAge) {
+  return `Max-Age=${maxAge}; Path=/; HttpOnly; SameSite=Lax${cookieSecure(req) ? '; Secure' : ''}`;
+}
+
+// Signed session cookie: base64url({v:2,u}) + '.' + hmac hex. Old HMAC-of-passcode cookies still mean legacy.
+function signSession(userId) {
+  const payload = Buffer.from(JSON.stringify({ v: 2, u: String(userId) }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SECRET()).update('done-v2:' + payload).digest('hex');
+  return `${payload}.${sig}`;
+}
+function parseSessionCookie(raw) {
+  if (!raw) return null;
+  if (eq(raw, legacyToken())) return { userId: LEGACY_USER };
+  const i = raw.lastIndexOf('.');
+  if (i < 1) return null;
+  const payload = raw.slice(0, i), sig = raw.slice(i + 1);
+  if (!/^[0-9a-f]{64}$/i.test(sig)) return null;
+  const expect = crypto.createHmac('sha256', SECRET()).update('done-v2:' + payload).digest('hex');
+  if (!eq(sig.toLowerCase(), expect.toLowerCase())) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (!data || data.v !== 2 || typeof data.u !== 'string') return null;
+    if (data.u === LEGACY_USER) return { userId: LEGACY_USER };
+    if (!USER_RE.test(data.u) || RESERVED.has(data.u)) return null;
+    return { userId: data.u };
+  } catch { return null; }
+}
+
+/** @returns {{ userId: string } | null} */
+function session(req) {
   const h = passcodeFrom(req);
-  if (h && passwordOk(h)) return true;
-  const c = cookieFrom(req);
-  return !!c && eq(c, token());
+  if (h && passwordOk(h)) return { userId: LEGACY_USER };
+  return parseSessionCookie(cookieFrom(req));
 }
-function setAuthCookie(res) {
-  res.setHeader('Set-Cookie', `${COOKIE}=${token()}; Max-Age=31536000; Path=/; HttpOnly; Secure; SameSite=Lax`);
+function authed(req) { return !!session(req); }
+function setAuthCookie(res, userId = LEGACY_USER, req) {
+  const token = signSession(userId);
+  res.setHeader('Set-Cookie', `${COOKIE}=${encodeURIComponent(token)}; ${cookieAttrs(req, 31536000)}`);
+}
+function clearAuthCookie(res, req) {
+  res.setHeader('Set-Cookie', `${COOKIE}=; ${cookieAttrs(req, 0)}`);
+}
+
+function normalizeUsername(v) {
+  return String(v == null ? '' : v).trim().toLowerCase();
+}
+function validateUsername(v) {
+  const u = normalizeUsername(v);
+  if (!USER_RE.test(u)) throw Object.assign(new Error('username must be 3–32 chars: start with a letter, then letters, numbers, _ or -'), { status: 400 });
+  if (RESERVED.has(u)) throw Object.assign(new Error('that username is reserved'), { status: 400 });
+  return u;
+}
+function validatePassword(v) {
+  const p = String(v == null ? '' : v);
+  if (p.length < 4) throw Object.assign(new Error('password must be at least 4 characters'), { status: 400 });
+  if (p.length > 200) throw Object.assign(new Error('password is too long'), { status: 400 });
+  return p;
+}
+
+const SCRYPT = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+function hashPassword(password, salt = crypto.randomBytes(16)) {
+  const hash = crypto.scryptSync(String(password), salt, 64, SCRYPT);
+  return { salt: salt.toString('hex'), hash: hash.toString('hex') };
+}
+function verifyPassword(password, saltHex, hashHex) {
+  try {
+    const hash = crypto.scryptSync(String(password), Buffer.from(saltHex, 'hex'), 64, SCRYPT);
+    const expect = Buffer.from(hashHex, 'hex');
+    return expect.length === hash.length && crypto.timingSafeEqual(hash, expect);
+  } catch { return false; }
 }
 
 function dayKey(offset = 0) {
@@ -55,6 +128,12 @@ const DEFAULT_LISTS = [
   { id: 'social', name: 'Social Media', color: '#a855f7', order: 2 },
   { id: 'website', name: 'Strategy.com', color: '#2f6bff', order: 3 },
 ];
+// Fresh accounts get these starter lists (rename/recolor/reorder/add/delete freely). Legacy store keeps DEFAULT_LISTS.
+const STARTER_LISTS = [
+  { id: 'personal', name: 'Personal', color: '#e5484d', order: 0 },
+  { id: 'work', name: 'Work', color: '#2f6bff', order: 1 },
+  { id: 'errands', name: 'Errands', color: '#2fb36d', order: 2 },
+];
 const LIST_ALIASES = { web: 'website', site: 'website', investor: 'ir', investors: 'ir', 'investor relations': 'ir', 'investor-relations': 'ir', investor_relations: 'ir', 'social media': 'social', 'social-media': 'social', social_media: 'social' };
 const MAX_LISTS = 20;
 const HEX = /^#[0-9a-f]{6}$/i;
@@ -63,16 +142,16 @@ const cleanName = (v) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim().
 const slugify = (name) => cleanName(name).toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'list';
 function uniqueSlug(base, taken) { let id = base, n = 2; while (taken.has(id)) id = `${base}-${n++}`; return id; }
 // Valid, de-duplicated lists sorted by order (orders renumbered 0..n-1). Seeds the defaults when nothing is saved.
-function listSettings(data) {
-  const saved = Array.isArray(data && data.lists) && data.lists.length ? data.lists : DEFAULT_LISTS;
+function listSettings(data, fallbackLists = DEFAULT_LISTS) {
+  const saved = Array.isArray(data && data.lists) && data.lists.length ? data.lists : fallbackLists;
   const seen = new Set(), out = [];
   saved.forEach((s, i) => {
     if (!s || !SLUG.test(String(s.id || '')) || seen.has(s.id) || out.length >= MAX_LISTS) return;
     seen.add(s.id);
-    const d = DEFAULT_LISTS.find((x) => x.id === s.id);
+    const d = fallbackLists.find((x) => x.id === s.id) || DEFAULT_LISTS.find((x) => x.id === s.id);
     out.push({ id: s.id, name: cleanName(s.name) || (d ? d.name : s.id), color: HEX.test(String(s.color || '')) ? String(s.color).toLowerCase() : d ? d.color : '#7d838d', order: Number.isFinite(+s.order) ? +s.order : 1000 + i, ...(s.updated_at ? { updated_at: s.updated_at } : {}) });
   });
-  if (!seen.has('personal')) out.unshift({ ...DEFAULT_LISTS[0], order: -1 });
+  if (!seen.has('personal')) out.unshift({ ...(fallbackLists.find((x) => x.id === 'personal') || DEFAULT_LISTS[0]), order: -1 });
   out.sort((a, b) => a.order - b.order);
   out.forEach((l, i) => { l.order = i; });
   return out;
@@ -149,38 +228,65 @@ function configured() {
   return !!(process.env.BLOB_READ_WRITE_TOKEN || process.env.DONE_DEV);
 }
 
-// ── storage: one JSON document in a private Vercel Blob ──────────────────────
-// { tasks: { [id]: task }, deleted: { [id]: isoTimestamp }, lists: [{ id, name, color, order }], migrations: {} }
+// ── storage: one JSON document per account in a private Vercel Blob ──────────
+// Legacy (APP_PASSCODE / x-passcode): done/tasks.json — never moved or renamed.
+// Per-user accounts: done/users/<username>/tasks.json
+// Accounts registry: done/accounts.json { users: { [username]: { salt, hash, created_at } } }
 // Writes use the blob ETag (optimistic concurrency) and retry on conflict, so
 // concurrent writers (phone, laptop, assistant) never clobber each other.
 const { put, get, BlobPreconditionFailedError } = require('@vercel/blob');
-const PATH = 'done/tasks.json';
+const LEGACY_PATH = 'done/tasks.json';
+const ACCOUNTS_PATH = 'done/accounts.json';
 
-let mem = { tasks: {}, deleted: {}, lists: null, migrations: {} };   // DONE_DEV only (scripts/dev.js)
-async function load() {
-  if (process.env.DONE_DEV) return { data: JSON.parse(JSON.stringify(mem)), etag: null };
-  const r = await get(PATH, { access: 'private', useCache: false });
-  if (!r || r.statusCode !== 200) return { data: { tasks: {}, deleted: {} }, etag: null };
-  const text = await new Response(r.stream).text();
-  const data = JSON.parse(text || '{}');
-  return { data: { tasks: data.tasks || {}, deleted: data.deleted || {}, lists: data.lists || null, migrations: data.migrations || {} }, etag: String(r.blob.etag || '').replace(/^W\//, '') || null };
+function tasksPath(userId) {
+  if (!userId || userId === LEGACY_USER) return LEGACY_PATH;
+  if (!USER_RE.test(userId) || RESERVED.has(userId)) throw Object.assign(new Error('invalid user'), { status: 400 });
+  return `done/users/${userId}/tasks.json`;
 }
 
-async function mutate(fn) {
+function emptyDoc(lists = STARTER_LISTS) {
+  const now = new Date().toISOString();
+  return {
+    tasks: {},
+    deleted: {},
+    lists: lists.map((l, i) => ({ ...l, order: i })),
+    migrations: { v9_due_dates: now },
+  };
+}
+
+const memTasks = new Map();   // DONE_DEV only
+let memAccounts = { users: {} };
+
+function memGet(userId) {
+  const id = userId || LEGACY_USER;
+  if (!memTasks.has(id)) memTasks.set(id, emptyDoc(id === LEGACY_USER ? DEFAULT_LISTS : STARTER_LISTS));
+  return JSON.parse(JSON.stringify(memTasks.get(id)));
+}
+function memSet(userId, data) { memTasks.set(userId || LEGACY_USER, data); }
+
+async function loadBlob(path) {
+  const r = await get(path, { access: 'private', useCache: false });
+  if (!r || r.statusCode !== 200) return { data: null, etag: null };
+  const text = await new Response(r.stream).text();
+  const data = JSON.parse(text || '{}');
+  return { data, etag: String(r.blob.etag || '').replace(/^W\//, '') || null };
+}
+
+async function putBlob(path, data, etag) {
+  await put(path, JSON.stringify(data), {
+    access: 'private', contentType: 'application/json', addRandomSuffix: false,
+    allowOverwrite: true, ...(etag ? { ifMatch: etag } : {}),
+  });
+}
+
+async function mutateBlob(path, seed, fn) {
   for (let i = 0; i < 9; i++) {
-    const { data, etag } = await load();
-    normalize(data);
+    let { data, etag } = await loadBlob(path);
+    if (!data) data = typeof seed === 'function' ? seed() : JSON.parse(JSON.stringify(seed));
     const result = await fn(data);
     if (result && result.skip) return result.value;
-    if (process.env.DONE_DEV) { mem = data; return result; }
-    // prune old tombstones
-    const cutoff = new Date(Date.now() - 90 * 86400000).toISOString();
-    for (const k of Object.keys(data.deleted)) if (data.deleted[k] < cutoff) delete data.deleted[k];
     try {
-      await put(PATH, JSON.stringify(data), {
-        access: 'private', contentType: 'application/json', addRandomSuffix: false,
-        allowOverwrite: true, ...(etag ? { ifMatch: etag } : {}),
-      });
+      await putBlob(path, data, etag);
       return result;
     } catch (e) {
       if (e instanceof BlobPreconditionFailedError || /precondition|etag/i.test(String(e && e.message))) { await new Promise((r) => setTimeout(r, 120 * (i + 1) + Math.random() * 150)); continue; }
@@ -188,6 +294,96 @@ async function mutate(fn) {
     }
   }
   const err = new Error('write conflict, please retry'); err.status = 409; throw err;
+}
+
+async function load(userId = LEGACY_USER) {
+  if (process.env.DONE_DEV) return { data: memGet(userId), etag: null };
+  const { data, etag } = await loadBlob(tasksPath(userId));
+  if (!data) return { data: emptyDoc(userId === LEGACY_USER ? DEFAULT_LISTS : STARTER_LISTS), etag: null };
+  return {
+    data: {
+      tasks: data.tasks || {},
+      deleted: data.deleted || {},
+      lists: data.lists || null,
+      migrations: data.migrations || {},
+    },
+    etag,
+  };
+}
+
+async function mutate(userId, fn) {
+  // Back-compat: mutate(fn) treated as legacy store (should not be used by new callers).
+  if (typeof userId === 'function') { fn = userId; userId = LEGACY_USER; }
+  const id = userId || LEGACY_USER;
+  if (process.env.DONE_DEV) {
+    const data = memGet(id);
+    normalize(data);
+    const result = await fn(data);
+    if (!(result && result.skip)) memSet(id, data);
+    return result && result.skip ? result.value : result;
+  }
+  for (let i = 0; i < 9; i++) {
+    const { data, etag } = await load(id);
+    normalize(data);
+    const result = await fn(data);
+    if (result && result.skip) return result.value;
+    // prune old tombstones
+    const cutoff = new Date(Date.now() - 90 * 86400000).toISOString();
+    for (const k of Object.keys(data.deleted)) if (data.deleted[k] < cutoff) delete data.deleted[k];
+    try {
+      await putBlob(tasksPath(id), data, etag);
+      return result;
+    } catch (e) {
+      if (e instanceof BlobPreconditionFailedError || /precondition|etag/i.test(String(e && e.message))) { await new Promise((r) => setTimeout(r, 120 * (i + 1) + Math.random() * 150)); continue; }
+      throw e;
+    }
+  }
+  const err = new Error('write conflict, please retry'); err.status = 409; throw err;
+}
+
+async function loadAccounts() {
+  if (process.env.DONE_DEV) return { data: JSON.parse(JSON.stringify(memAccounts)), etag: null };
+  const { data, etag } = await loadBlob(ACCOUNTS_PATH);
+  return { data: { users: (data && data.users) || {} }, etag };
+}
+
+async function mutateAccounts(fn) {
+  if (process.env.DONE_DEV) {
+    const data = JSON.parse(JSON.stringify(memAccounts));
+    const result = await fn(data);
+    if (!(result && result.skip)) memAccounts = data;
+    return result && result.skip ? result.value : result;
+  }
+  return mutateBlob(ACCOUNTS_PATH, () => ({ users: {} }), async (data) => {
+    data.users = data.users || {};
+    return fn(data);
+  });
+}
+
+async function createAccount(username, password) {
+  const u = validateUsername(username);
+  const p = validatePassword(password);
+  const { salt, hash } = hashPassword(p);
+  const now = new Date().toISOString();
+  await mutateAccounts((data) => {
+    if (data.users[u]) throw Object.assign(new Error('username already taken'), { status: 409 });
+    data.users[u] = { salt, hash, created_at: now };
+    return { username: u };
+  });
+  // Seed an isolated empty store (never touches done/tasks.json).
+  if (process.env.DONE_DEV) memSet(u, emptyDoc(STARTER_LISTS));
+  else await putBlob(tasksPath(u), emptyDoc(STARTER_LISTS), null);
+  return { username: u };
+}
+
+async function authenticateUser(username, password) {
+  const u = normalizeUsername(username);
+  if (!USER_RE.test(u) || RESERVED.has(u)) return null;
+  const { data } = await loadAccounts();
+  const rec = data.users[u];
+  if (!rec || !rec.salt || !rec.hash) return null;
+  if (!verifyPassword(password, rec.salt, rec.hash)) return null;
+  return { userId: u };
 }
 
 function cors(res) {
@@ -209,4 +405,9 @@ function readBody(req) {
   return b && typeof b === 'object' ? b : {};
 }
 
-module.exports = { parsePriority, DEFAULT_LISTS, MAX_LISTS, HEX, SLUG, cleanName, slugify, uniqueSlug, listSettings, publicLists, parseList, passwordOk, setAuthCookie, nyDate, dayDiff, dateOrNull, normalize, authed, configured, load, mutate, cors, json, readBody, parseDate, dayKey, UUID };
+module.exports = {
+  parsePriority, DEFAULT_LISTS, STARTER_LISTS, MAX_LISTS, HEX, SLUG, cleanName, slugify, uniqueSlug,
+  listSettings, publicLists, parseList, passwordOk, setAuthCookie, clearAuthCookie, nyDate, dayDiff, dateOrNull,
+  normalize, authed, session, LEGACY_USER, configured, load, mutate, cors, json, readBody, parseDate, dayKey, UUID,
+  createAccount, authenticateUser, validateUsername, validatePassword, normalizeUsername,
+};

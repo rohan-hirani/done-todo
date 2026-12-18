@@ -1,5 +1,5 @@
 const crypto = require('crypto');
-const { parsePriority, parseList, listSettings, publicLists, authed, configured, load, mutate, cors, json, readBody, parseDate, dateOrNull, normalize, UUID } = require('./_lib');
+const { parsePriority, parseList, listSettings, publicLists, session, configured, load, mutate, cors, json, readBody, parseDate, dateOrNull, normalize, UUID } = require('./_lib');
 
 const validIso = (v) => { const d = new Date(v); return v && !isNaN(d) ? d.toISOString() : null; };
 
@@ -41,18 +41,21 @@ function fields(b, { partial }) {
  *                                 priority: "high" | "normal" (or true/false; `high` boolean also accepted)
  * DELETE /api/tasks?id=<uuid>    delete
  * Requires the password cookie or an x-passcode header (see README).
+ * x-passcode / legacy APP_PASSCODE always targets Rohan's existing store (done/tasks.json).
  */
 module.exports = async (req, res) => {
   cors(res);
   if (req.method === 'OPTIONS') return json(res, 204, {});
-  if (!authed(req)) return json(res, 401, { error: 'invalid or missing passcode' });
+  const auth = session(req);
+  if (!auth) return json(res, 401, { error: 'invalid or missing passcode' });
   if (!configured()) return json(res, 503, { error: 'storage_not_configured' });
+  const userId = auth.userId;
 
   try {
     const id = req.query && req.query.id;
     if (req.method === 'GET') {
-      const { data } = await load();
-      if (normalize(data)) await mutate(() => true).catch(() => {});   // persist rollover (mutate normalizes before fn); best-effort
+      const { data } = await load(userId);
+      if (normalize(data)) await mutate(userId, () => true).catch(() => {});   // persist rollover (mutate normalizes before fn); best-effort
       const tasks = Object.values(data.tasks).sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
       return json(res, 200, { tasks, lists: publicLists(data) });
     }
@@ -65,7 +68,7 @@ module.exports = async (req, res) => {
       const tid = upsert ? String(b.id).toLowerCase() : crypto.randomUUID();
       const stamp = (upsert && validIso(b.updated_at)) || now;
       let created = true;
-      const task = await mutate((data) => {
+      const task = await mutate(userId, (data) => {
         if (f.list) {
           try { f.list = parseList(f.list, listSettings(data)); }
           catch (e) { if (!upsert) throw e; f.list = 'personal'; }   // app sync of a task whose list was deleted meanwhile
@@ -96,7 +99,7 @@ module.exports = async (req, res) => {
     if (req.method === 'PATCH') {
       if (!id || !UUID.test(id)) throw new Error('?id=<uuid> required');
       const f = fields(readBody(req), { partial: true });
-      const task = await mutate((data) => {
+      const task = await mutate(userId, (data) => {
         if (f.list) f.list = parseList(f.list, listSettings(data));
         const old = data.tasks[id];
         if (!old) return { skip: true, value: null };
@@ -107,7 +110,7 @@ module.exports = async (req, res) => {
     }
     if (req.method === 'DELETE') {
       if (!id || !UUID.test(id)) throw new Error('?id=<uuid> required');
-      await mutate((data) => { delete data.tasks[id]; data.deleted[id] = new Date().toISOString(); return true; });
+      await mutate(userId, (data) => { delete data.tasks[id]; data.deleted[id] = new Date().toISOString(); return true; });
       return json(res, 200, { ok: true });
     }
     return json(res, 405, { error: 'method not allowed' });

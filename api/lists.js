@@ -1,7 +1,7 @@
-const { DEFAULT_LISTS, MAX_LISTS, HEX, SLUG, cleanName, slugify, uniqueSlug, listSettings, publicLists, parseList, authed, configured, load, mutate, cors, json, readBody } = require('./_lib');
+const { DEFAULT_LISTS, MAX_LISTS, HEX, SLUG, cleanName, slugify, uniqueSlug, listSettings, publicLists, parseList, session, configured, load, mutate, cors, json, readBody } = require('./_lib');
 
 /**
- * Topic lists (stored in the blob doc as data.lists, shared by every device). Ids are stable slugs.
+ * Topic lists (stored in the blob doc as data.lists, shared by every device of that account). Ids are stable slugs.
  * GET    /api/lists                         {lists: [{id, name, color, order}]}  sorted by order
  * POST   /api/lists                         {name, color?, id?}  add a list (id = slug of the name unless a free slug is given)
  * PATCH  /api/lists?id=<id or name>         {name?, color?}  rename / recolor
@@ -29,18 +29,20 @@ function checkColor(c) {
 module.exports = async (req, res) => {
   cors(res);
   if (req.method === 'OPTIONS') return json(res, 204, {});
-  if (!authed(req)) return json(res, 401, { error: 'invalid or missing passcode' });
+  const auth = session(req);
+  if (!auth) return json(res, 401, { error: 'invalid or missing passcode' });
   if (!configured()) return json(res, 503, { error: 'storage_not_configured' });
+  const userId = auth.userId;
   try {
     const b = readBody(req);
     const ref = (req.query && req.query.id) || b.id;
     const now = new Date().toISOString();
     if (req.method === 'GET') {
-      const { data } = await load();
+      const { data } = await load(userId);
       return json(res, 200, { lists: publicLists(data) });
     }
     if (req.method === 'POST') {
-      const result = await mutate((data) => {
+      const result = await mutate(userId, (data) => {
         const cur = listSettings(data);
         if (cur.length >= MAX_LISTS) throw err(`at most ${MAX_LISTS} lists`);
         const name = checkName(b.name, cur, null);
@@ -56,7 +58,7 @@ module.exports = async (req, res) => {
     }
     if (req.method === 'PATCH') {
       if (!ref) throw err('?id=<list id> required');
-      const lists = await mutate((data) => {
+      const lists = await mutate(userId, (data) => {
         const cur = listSettings(data);
         const id = parseList(ref, cur);
         const patch = {};
@@ -70,7 +72,7 @@ module.exports = async (req, res) => {
     }
     if (req.method === 'PUT') {
       if (!Array.isArray(b.order)) throw err('send {order: [list ids]}');
-      const lists = await mutate((data) => {
+      const lists = await mutate(userId, (data) => {
         const cur = listSettings(data);
         const rank = new Map(b.order.map((x, i) => [String(x).toLowerCase(), i]));
         const sorted = cur.slice().sort((x, y) => (rank.has(x.id) ? rank.get(x.id) : 1e6 + x.order) - (rank.has(y.id) ? rank.get(y.id) : 1e6 + y.order));
@@ -81,7 +83,7 @@ module.exports = async (req, res) => {
     }
     if (req.method === 'DELETE') {
       if (!ref) throw err('?id=<list id> required');
-      const out = await mutate((data) => {
+      const out = await mutate(userId, (data) => {
         const cur = listSettings(data);
         let id;
         try { id = parseList(ref, cur); } catch { return { skip: true, value: { gone: true, moved: 0, lists: cur } }; }   // already deleted

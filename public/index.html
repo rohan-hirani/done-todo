@@ -39,17 +39,22 @@
 <link rel="icon" type="image/svg+xml" href="/icons/icon.svg">
 <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png">
 <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css?v=13">
+<link rel="stylesheet" href="/styles.css?v=14">
 </head>
 <body>
 <div id="gate" class="gate" hidden>
   <form id="gateForm" class="gate-card" autocomplete="on">
     <svg class="logo" viewBox="0 0 100 100" aria-hidden="true"><rect width="100" height="100" rx="24" fill="var(--blue)"/><path d="M29 52l15 15 28-33" fill="none" stroke="#fff" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/><circle cx="80" cy="20" r="7" fill="var(--red)"/></svg>
     <h1>Done</h1>
-    <p class="gate-sub">Enter your password to continue</p>
+    <div class="gate-tabs" role="tablist" aria-label="Account">
+      <button type="button" class="gate-tab" role="tab" id="gateTabSignIn" aria-selected="true" data-mode="signin">Sign in</button>
+      <button type="button" class="gate-tab" role="tab" id="gateTabCreate" aria-selected="false" data-mode="create">Create account</button>
+    </div>
+    <p class="gate-sub" id="gateSub">Sign in with your username, or leave it blank and use the shared passcode.</p>
+    <input id="gateUser" type="text" name="username" placeholder="Username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" aria-label="Username" inputmode="text">
     <input id="gatePw" type="password" name="password" placeholder="Password" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" aria-label="Password" aria-describedby="gateErr">
     <p id="gateErr" class="gate-err" role="alert"></p>
-    <button class="primary" type="submit" id="gateBtn">Unlock</button>
+    <button class="primary" type="submit" id="gateBtn">Sign in</button>
   </form>
 </div>
 <script>try{if(!localStorage.getItem('done.auth'))document.documentElement.classList.add('needs-auth')}catch(e){}</script>
@@ -163,6 +168,7 @@
   <label class="toggle"><span>Voice first<small>Start recording as soon as capture opens</small></span><input type="checkbox" id="setVoice"></label>
   <div class="set-actions">
         <button class="ghost" id="setHelp">Shortcuts</button>
+        <button class="ghost danger" id="setSignOut" type="button">Sign out</button>
   </div>
   <div class="row"><button class="primary" data-close>Done</button></div>
 </dialog>
@@ -221,6 +227,6 @@
   <div class="row"><button class="primary" data-close>Close</button></div>
 </dialog>
 
-<script type="module" src="/app.js?v=13"></script>
+<script type="module" src="/app.js?v=14"></script>
 </body>
 </html>

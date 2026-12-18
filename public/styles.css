@@ -188,10 +188,14 @@ kbd{font:600 12.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(-
 .swipe-actions button{flex:1;display:grid;place-items:center;color:#fff;font-size:12.5px;font-weight:800;gap:2px;align-content:center}
 .swipe-actions svg{width:22px;height:22px}
 .swipe-actions .act-star{background:var(--red)}.swipe-actions .act-move{background:var(--blue)}.swipe-actions .act-del{background:var(--red)}
-.prio{display:none;align-items:center;justify-content:center;min-width:17px;height:17px;padding:0 4px;margin-right:7px;border-radius:5px;background:var(--red);color:#fff;font-size:12.5px;font-weight:900;line-height:1;vertical-align:2px}
-.task.high .prio{display:inline-flex}
+.prio-btn{flex:none;display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;margin:0 2px 0 -2px;padding:0;border:0;border-radius:10px;background:transparent;color:var(--muted);font:inherit;font-size:16px;font-weight:800;line-height:1;opacity:.38;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;transition:opacity .15s,color .15s,background .15s,transform .12s}
+.prio-btn:hover,.prio-btn:focus-visible{opacity:.72;background:var(--hover);outline:0}
+.prio-btn:active{transform:scale(.9)}
+.task.high .prio-btn{opacity:1;color:var(--red);font-weight:900}
+.task.high .prio-btn:hover,.task.high .prio-btn:focus-visible{background:color-mix(in srgb,var(--red) 12%,transparent)}
 .task.high:not(.done) .title{font-weight:650}
-.task.high.done .prio{opacity:.45}
+.task.high.done .prio-btn{opacity:.45}
+.task.done .prio-btn{opacity:.28}
 .title{min-height:24px}
 
 .board{padding-bottom:calc(env(safe-area-inset-bottom) + 24px)}
@@ -238,8 +242,9 @@ body.capturing .cap-backdrop{opacity:1;pointer-events:auto}
 .toggle input{width:46px;height:28px;flex:none;appearance:none;-webkit-appearance:none;border-radius:99px;background:var(--line);position:relative;transition:background .2s;padding:0;border:0}
 .toggle input::after{content:"";position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;transition:transform .25s var(--ease);box-shadow:0 1px 3px rgba(0,0,0,.3)}
 .toggle input:checked{background:var(--blue)}.toggle input:checked::after{transform:translateX(18px)}
-.set-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.set-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-top:12px;padding:8px 0 4px}
 .set-actions .ghost{background:var(--hover);color:var(--ink)}
+.set-actions .danger{color:var(--red)}
 .fine{font-size:13px;margin:10px 0 0!important}
 
 .hero{display:none;flex-direction:column;align-items:center;padding:6px 0 10px}
@@ -323,14 +328,17 @@ body.capturing .cap-backdrop{opacity:1;pointer-events:auto}
 /* password gate */
 .gate{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;padding:24px;background:var(--bg)}
 .gate[hidden]{display:none}
-.gate-card{width:100%;max-width:340px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:12px}
+.gate-card{width:100%;max-width:360px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:12px}
 .gate-card .logo{width:64px;height:64px;margin-bottom:4px}
 .gate-card h1{margin:0;font-size:28px;letter-spacing:-.02em}
-.gate-sub{margin:0 0 6px;color:var(--muted);font-size:15px}
-.gate-card input{width:100%;font-size:18px;padding:14px 16px;border-radius:14px;border:1.5px solid var(--line);background:var(--surface);color:var(--ink);text-align:center;outline:none;transition:border-color .2s}
+.gate-tabs{display:flex;width:100%;padding:3px;border-radius:12px;background:var(--hover);gap:2px}
+.gate-tab{flex:1;padding:10px 8px;border:0;border-radius:10px;background:transparent;color:var(--muted);font:inherit;font-size:14px;font-weight:700;cursor:pointer;touch-action:manipulation}
+.gate-tab[aria-selected=true]{background:var(--surface);color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.08)}
+.gate-sub{margin:0 0 2px;color:var(--muted);font-size:14px;line-height:1.35;max-width:30em}
+.gate-card input{width:100%;font-size:17px;padding:14px 16px;border-radius:14px;border:1.5px solid var(--line);background:var(--surface);color:var(--ink);text-align:center;outline:none;transition:border-color .2s}
 .gate-card input:focus{border-color:var(--blue)}
 .gate-card.bad input{border-color:var(--red);animation:gshake .35s}
-.gate-card button{width:100%;padding:14px;font-size:17px;border-radius:14px}
+.gate-card > button.primary{width:100%;padding:14px;font-size:17px;border-radius:14px}
 .gate-err{min-height:20px;margin:0;color:var(--red);font-size:14px}
 @keyframes gshake{25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
 html.needs-auth body>:not(#gate):not(script){visibility:hidden}

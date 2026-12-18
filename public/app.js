@@ -228,20 +228,28 @@ function makeLi(t) {
     <div class="swipe-actions"><button class="act-star" aria-label="Toggle high priority">${I_BANG}<span>Priority</span></button><button class="act-move" aria-label="Move">${I_MOVE}<span>Move</span></button><button class="act-del" aria-label="Delete">${I_TRASH}<span>Delete</span></button></div>
     <div class="task-in">
       <button class="check" role="checkbox" aria-checked="false" aria-label="Complete task">${ICON_CHECK}</button>
-      <div class="body"><span><span class="prio" role="img" aria-label="High priority" title="High priority">!</span><span class="title" tabindex="0" role="button" aria-label="Edit task"></span></span><span class="due" hidden></span></div>
+      <button type="button" class="prio-btn" aria-pressed="false" aria-label="Mark high priority" title="Toggle high priority">!</button>
+      <div class="body"><span><span class="title" tabindex="0" role="button" aria-label="Edit task"></span></span><span class="due" hidden></span></div>
       <button class="more" aria-haspopup="menu" aria-label="Move or delete task">${ICON_MORE}</button>
     </div>`;
   return li;
 }
 function updateLi(li, t, key) {
   const sig = taskSig(t, key);
+  const high = isHigh(t);
   li.classList.toggle('done', t.done);
-  li.classList.toggle('high', isHigh(t));
+  li.classList.toggle('high', high);
   $('.check', li).setAttribute('aria-checked', String(t.done));
+  const prio = $('.prio-btn', li);
+  if (prio) {
+    prio.setAttribute('aria-pressed', String(high));
+    prio.setAttribute('aria-label', high ? 'Remove high priority' : 'Mark high priority');
+    prio.title = high ? 'High priority — tap to clear' : 'Mark high priority';
+  }
   if (li.dataset.sig === sig) return;
   li.dataset.sig = sig;
   if (!li.classList.contains('editing')) $('.title', li).textContent = t.title;
-  $('.act-star span', li).textContent = isHigh(t) ? 'Normal' : 'Priority';
+  $('.act-star span', li).textContent = high ? 'Normal' : 'Priority';
   const due = $('.due', li), lbl = t.done ? '' : dueLabel(t.date);
   due.hidden = !lbl; due.textContent = lbl;
   due.classList.toggle('soon', !!t.date && t.date <= todayKey());
@@ -548,6 +556,7 @@ board.addEventListener('click', (e) => {
   if (!li) return;
   const id = li.dataset.id;
   if (e.target.closest('.check')) return toggle(id, $('.check', li));
+  if (e.target.closest('.prio-btn')) return togglePin(id);
   if (e.target.closest('.more')) return openMenu(id, $('.more', li));
   if (e.target.closest('.act-star')) { closeSwipe(); return togglePin(id); }
   if (e.target.closest('.act-move')) return openMenu(id, e.target.closest('.act-move'));
@@ -605,7 +614,7 @@ function closeSwipe(except) {
 board.addEventListener('pointerdown', (e) => {
   const li = e.target.closest('.task');
   if (openLi && (!li || li !== openLi)) closeSwipe();
-  if (!li || e.target.closest('.check,input,.swipe-actions') || (e.pointerType === 'mouse' && e.button !== 0) || li.classList.contains('editing')) return;
+  if (!li || e.target.closest('.check,.prio-btn,input,.swipe-actions') || (e.pointerType === 'mouse' && e.button !== 0) || li.classList.contains('editing')) return;
   Object.assign(drag, { li, moved: false, swipe: false, crossed: 0, startX: e.clientX, startY: e.clientY, pid: e.pointerId, touch: e.pointerType !== 'mouse', lastX: e.clientX, lastY: e.clientY, base: li.classList.contains('open') ? -ACT_W : 0 });
   if (drag.touch) drag.timer = setTimeout(() => { if (!drag.swipe) beginDrag(e); }, 380);
 });
@@ -1452,26 +1461,85 @@ function renderSync() {
   }[S.mode];
   $('#syncBtn').title = txt; $('#syncBtn').setAttribute('aria-label', txt);
 }
-/* ── password gate: entered once per device; long-lived cookie keeps it unlocked ── */
+/* ── auth gate: sign in / create account; long-lived cookie keeps it unlocked ── */
 const gate = $('#gate');
+let gateMode = 'signin';
+function setGateMode(mode) {
+  gateMode = mode === 'create' ? 'create' : 'signin';
+  const create = gateMode === 'create';
+  $$('.gate-tab', gate).forEach((t) => t.setAttribute('aria-selected', String(t.dataset.mode === gateMode)));
+  $('#gateSub').textContent = create
+    ? 'Pick a username and password. Your lists stay private to this account.'
+    : 'Sign in with your username, or leave it blank and use the shared passcode.';
+  $('#gateBtn').textContent = create ? 'Create account' : 'Sign in';
+  $('#gateUser').autocomplete = create ? 'username' : 'username';
+  $('#gatePw').autocomplete = create ? 'new-password' : 'current-password';
+  $('#gatePw').placeholder = 'Password';
+  $('#gateErr').textContent = '';
+  $('#gateForm').classList.remove('bad');
+}
+function clearAccountCache() {
+  S.tasks = {};
+  S.queue = [];
+  S.lists = null;
+  try { localStorage.removeItem(LS); localStorage.removeItem('done:stats'); } catch {}
+  persist();
+  render();
+}
 function showGate() {
   try { localStorage.removeItem('done.auth'); } catch {}
   document.documentElement.classList.add('needs-auth'); gate.hidden = false;
-  setTimeout(() => $('#gatePw').focus(), 50);
+  setGateMode(gateMode || 'signin');
+  setTimeout(() => ($('#gateUser').value ? $('#gatePw') : $('#gateUser')).focus(), 50);
 }
 function hideGate() { document.documentElement.classList.remove('needs-auth'); gate.hidden = true; }
+gate.addEventListener('click', (e) => {
+  const tab = e.target.closest('.gate-tab');
+  if (!tab) return;
+  setGateMode(tab.dataset.mode);
+  ($('#gateUser').value ? $('#gatePw') : $('#gateUser')).focus();
+});
 $('#gateForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const err = $('#gateErr'), card = $('#gateForm'), btn = $('#gateBtn');
+  const username = $('#gateUser').value.trim();
+  const password = $('#gatePw').value;
   card.classList.remove('bad'); err.textContent = ''; btn.disabled = true;
   try {
-    const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: $('#gatePw').value }) });
-    if (r.ok) { try { localStorage.setItem('done.auth', '1'); } catch {} $('#gatePw').value = ''; hideGate(); sync(); return; }
-    err.textContent = r.status === 429 ? 'Too many tries. Give it a minute.' : 'That’s not quite right. Try again.';
-    card.classList.add('bad'); $('#gatePw').select();
+    if (gateMode === 'create' && !username) { err.textContent = 'Choose a username to create an account.'; card.classList.add('bad'); $('#gateUser').focus(); return; }
+    const body = gateMode === 'create'
+      ? { username, password, create: true }
+      : username ? { username, password } : { password };
+    const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const data = await r.json().catch(() => ({}));
+    if (r.ok) {
+      try { localStorage.setItem('done.auth', data.user || '1'); } catch {}
+      clearAccountCache();
+      $('#gatePw').value = '';
+      hideGate();
+      sync();
+      return;
+    }
+    err.textContent = r.status === 429 ? 'Too many tries. Give it a minute.'
+      : r.status === 409 ? 'That username is taken. Try another.'
+      : (data.error && gateMode === 'create') ? data.error
+      : username || gateMode === 'create' ? 'Check your username and password.'
+      : 'That’s not quite right. Try again.';
+    card.classList.add('bad');
+    (username ? $('#gatePw') : $('#gatePw')).select();
   } catch { err.textContent = 'Can’t reach the server. Check your connection.'; }
   finally { btn.disabled = false; }
 });
+async function signOut() {
+  try { await fetch('/api/login', { method: 'DELETE' }); } catch {}
+  clearAccountCache();
+  try { setDlg.close(); } catch {}
+  $('#gateUser').value = '';
+  $('#gatePw').value = '';
+  setGateMode('signin');
+  showGate();
+}
+$('#setSignOut').addEventListener('click', () => { signOut(); });
 async function sync() {
   if (syncing) { again = true; return; }
   if (!navigator.onLine) return setMode('offline');
