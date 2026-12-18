@@ -188,14 +188,20 @@ kbd{font:600 12.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(-
 .swipe-actions button{flex:1;display:grid;place-items:center;color:#fff;font-size:12.5px;font-weight:800;gap:2px;align-content:center}
 .swipe-actions svg{width:22px;height:22px}
 .swipe-actions .act-star{background:var(--red)}.swipe-actions .act-move{background:var(--blue)}.swipe-actions .act-del{background:var(--red)}
-.prio-btn{flex:none;display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;margin:0 2px 0 -2px;padding:0;border:0;border-radius:10px;background:transparent;color:var(--muted);font:inherit;font-size:16px;font-weight:800;line-height:1;opacity:.38;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;transition:opacity .15s,color .15s,background .15s,transform .12s}
-.prio-btn:hover,.prio-btn:focus-visible{opacity:.72;background:var(--hover);outline:0}
+/* One-tap priority: right side next to ⋯ — left stays checkbox + title only */
+.prio-btn{flex:none;align-self:flex-start;display:inline-flex;align-items:center;justify-content:center;width:36px;height:44px;margin:0;padding:0;border:0;border-radius:10px;background:transparent;color:var(--muted);font:inherit;font-size:15px;font-weight:800;line-height:1;opacity:.34;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;transition:opacity .15s,color .15s,background .15s,transform .12s}
+.prio-btn:hover,.prio-btn:focus-visible{opacity:.7;background:var(--hover);outline:0;color:var(--ink)}
 .prio-btn:active{transform:scale(.9)}
 .task.high .prio-btn{opacity:1;color:var(--red);font-weight:900}
-.task.high .prio-btn:hover,.task.high .prio-btn:focus-visible{background:color-mix(in srgb,var(--red) 12%,transparent)}
+.task.high .prio-btn:hover,.task.high .prio-btn:focus-visible{background:color-mix(in srgb,var(--red) 12%,transparent);color:var(--red)}
 .task.high:not(.done) .title{font-weight:650}
 .task.high.done .prio-btn{opacity:.45}
 .task.done .prio-btn{opacity:.28}
+@media (hover:hover) and (pointer:fine){
+  .prio-btn{opacity:.22}
+  .task:hover .prio-btn,.task:focus-within .prio-btn,.prio-btn:focus-visible{opacity:.55}
+  .task.high .prio-btn,.task.high:hover .prio-btn,.task.high:focus-within .prio-btn{opacity:1}
+}
 .title{min-height:24px}
 
 .board{padding-bottom:calc(env(safe-area-inset-bottom) + 24px)}

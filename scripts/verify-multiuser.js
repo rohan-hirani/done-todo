@@ -144,13 +144,17 @@ async function main() {
     ok('priority PATCH toggle (one-tap sync path)');
 
     // UI presence checks (static)
-    const appJs = await req('GET', '/app.js?v=14');
+    const appJs = await req('GET', '/app.js?v=15');
     assert(/prio-btn/.test(appJs.raw), 'prio-btn missing from app.js');
     assert(/setSignOut/.test(appJs.raw), 'sign out missing from app.js');
     assert(/create:\s*true/.test(appJs.raw), 'create account client path missing');
+    // Priority control sits after .body and before .more (right side), so left stays checkbox + title.
+    const makeLiSrc = (appJs.raw.match(/function makeLi\([\s\S]*?^}/m) || [''])[0];
+    assert(/class="body"[\s\S]*prio-btn[\s\S]*class="more"/.test(makeLiSrc), 'prio-btn should be on the right next to ⋯');
+    assert(!/prio-btn[\s\S]*class="body"/.test(makeLiSrc), 'prio-btn should not precede body (left indent)');
     const html = await req('GET', '/');
     assert(/gateTabSignIn/.test(html.raw) && /Create account/.test(html.raw) && /setSignOut/.test(html.raw), 'gate/sign-out markup missing');
-    const css = await req('GET', '/styles.css?v=14');
+    const css = await req('GET', '/styles.css?v=15');
     assert(/\.prio-btn/.test(css.raw), 'prio-btn styles missing');
     ok('UI markup for gate, sign-out, and priority toggle');
 
