@@ -39,7 +39,7 @@
 <link rel="icon" type="image/svg+xml" href="/icons/icon.svg">
 <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png">
 <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css?v=17">
+<link rel="stylesheet" href="/styles.css?v=18">
 </head>
 <body>
 <div id="gate" class="gate" hidden>
@@ -146,6 +146,25 @@
   <button role="menuitem" data-act="tomorrow">Tomorrow</button>
   <label class="menu-date" role="menuitem">Pick a date <input type="date" id="menuDate"></label>
   <button role="menuitem" data-act="someday">No due date</button>
+  <hr>
+  <p class="menu-cap">Repeat</p>
+  <div class="menu-repeat" id="menuRepeat" role="group" aria-label="Repeat">
+    <button type="button" role="menuitemradio" data-repeat="off" aria-checked="true">Off</button>
+    <button type="button" role="menuitemradio" data-repeat="daily" aria-checked="false">Daily</button>
+    <button type="button" role="menuitemradio" data-repeat="weekdays" aria-checked="false">Weekdays</button>
+    <button type="button" role="menuitemradio" data-repeat="weekly" aria-checked="false">Weekly</button>
+    <button type="button" role="menuitemradio" data-repeat="monthly" aria-checked="false">Monthly</button>
+  </div>
+  <div class="menu-dows" id="menuDows" role="group" aria-label="Day of week" hidden>
+    <button type="button" data-dow="0" aria-pressed="false">S</button>
+    <button type="button" data-dow="1" aria-pressed="false">M</button>
+    <button type="button" data-dow="2" aria-pressed="false">T</button>
+    <button type="button" data-dow="3" aria-pressed="false">W</button>
+    <button type="button" data-dow="4" aria-pressed="false">T</button>
+    <button type="button" data-dow="5" aria-pressed="false">F</button>
+    <button type="button" data-dow="6" aria-pressed="false">S</button>
+  </div>
+  <hr>
   <button role="menuitem" data-act="pin" id="menuPin">Mark high priority</button>
   <hr>
   <button role="menuitem" data-act="delete" class="danger">Delete</button>
@@ -227,6 +246,6 @@
   <div class="row"><button class="primary" data-close>Close</button></div>
 </dialog>
 
-<script type="module" src="/app.js?v=17"></script>
+<script type="module" src="/app.js?v=18"></script>
 </body>
 </html>

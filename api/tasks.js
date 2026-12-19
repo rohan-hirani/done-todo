@@ -1,9 +1,15 @@
 const crypto = require('crypto');
-const { parsePriority, parseList, listSettings, publicLists, session, configured, load, mutate, cors, json, readBody, parseDate, dateOrNull, normalize, UUID } = require('./_lib');
+const {
+  parsePriority, parseList, listSettings, publicLists, session, configured, load, mutate, cors, json, readBody,
+  parseDate, dateOrNull, normalize, UUID, calendarToday,
+} = require('./_lib');
+const {
+  parseRepeat, applyRepeatToTask, onDoneChange, removeRecurrence,
+} = require('./_recurrence');
 
 const validIso = (v) => { const d = new Date(v); return v && !isNaN(d) ? d.toISOString() : null; };
 
-function fields(b, { partial }) {
+function fields(b, { partial, today }) {
   const out = {};
   if (!partial || b.title !== undefined) {
     const t = typeof b.title === 'string' ? b.title.trim() : '';
@@ -29,19 +35,23 @@ function fields(b, { partial }) {
   if (b.original_date !== undefined) out.original_date = dateOrNull(b.original_date);
   if (b.rollovers !== undefined) out.rollovers = Math.max(0, Math.min(10000, parseInt(b.rollovers, 10) || 0));
   if (typeof b.source === 'string') out.source = b.source.slice(0, 40);
+  if (b.recurrence_id !== undefined) out.recurrence_id = b.recurrence_id ? String(b.recurrence_id) : null;
+  if (b.repeat !== undefined) {
+    const due = out.date !== undefined ? out.date : null;
+    const dow = due ? new Date(due + 'T12:00:00Z').getUTCDay() : new Date(today + 'T12:00:00Z').getUTCDay();
+    const dom = due ? Number(due.slice(8, 10)) : Number(today.slice(8, 10));
+    out.repeat = parseRepeat(b.repeat, { defaultDow: dow, defaultDom: dom });
+  }
   return out;
 }
 
 /**
- * GET    /api/tasks              {tasks, lists}  (lists = [{id, name, color, order}], sorted by order)
- * POST   /api/tasks              {title, list?, date?, priority?, ...}  create (or upsert when "id" is given; newest updated_at wins)
- *                                 list: a list id or the list's current display name (case-insensitive); default personal
- *                                 date: optional due date (YYYY-MM-DD, "today", "tomorrow"); omitted/null = no due date
- * PATCH  /api/tasks?id=<uuid>    partial update (title, list, date, done, position, priority)
- *                                 priority: "high" | "normal" (or true/false; `high` boolean also accepted)
- * DELETE /api/tasks?id=<uuid>    delete
+ * GET    /api/tasks              {tasks, lists}  (materializes due recurrences)
+ * POST   /api/tasks              create/upsert; optional repeat
+ * PATCH  /api/tasks?id=<uuid>    partial update (incl. done, repeat)
+ * DELETE /api/tasks?id=<uuid>    delete (+ removes linked recurrence rule)
  * Requires the password cookie or an x-passcode header (see README).
- * x-passcode / legacy APP_PASSCODE always targets Rohan's existing store (done/tasks.json).
+ * DONE_DEV: send x-done-today: YYYY-MM-DD to simulate the calendar day.
  */
 module.exports = async (req, res) => {
   cors(res);
@@ -50,18 +60,20 @@ module.exports = async (req, res) => {
   if (!auth) return json(res, 401, { error: 'invalid or missing passcode' });
   if (!configured()) return json(res, 503, { error: 'storage_not_configured' });
   const userId = auth.userId;
+  const today = calendarToday(req);
 
   try {
     const id = req.query && req.query.id;
     if (req.method === 'GET') {
-      const { data } = await load(userId);
-      if (normalize(data)) await mutate(userId, () => true).catch(() => {});   // persist rollover (mutate normalizes before fn); best-effort
+      // Single normalize+materialize path so spawned ids match the store. Skip the
+      // write when nothing changed so polling GET doesn't thrash the blob.
+      const data = await mutate(userId, (d) => ({ skip: true, value: d }), { today });
       const tasks = Object.values(data.tasks).sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
       return json(res, 200, { tasks, lists: publicLists(data) });
     }
     if (req.method === 'POST') {
       const b = readBody(req);
-      const f = fields(b, { partial: false });
+      const f = fields(b, { partial: false, today });
       const now = new Date().toISOString();
       const upsert = b.id !== undefined;
       if (upsert && !UUID.test(String(b.id))) throw new Error('id must be a uuid');
@@ -71,13 +83,14 @@ module.exports = async (req, res) => {
       const task = await mutate(userId, (data) => {
         if (f.list) {
           try { f.list = parseList(f.list, listSettings(data)); }
-          catch (e) { if (!upsert) throw e; f.list = 'personal'; }   // app sync of a task whose list was deleted meanwhile
+          catch (e) { if (!upsert) throw e; f.list = 'personal'; }
         }
         const old = data.tasks[tid];
-        if (data.deleted[tid] && data.deleted[tid] >= stamp) return { skip: true, value: null };   // deleted after this write
-        if (old && old.updated_at > stamp) { created = false; return { skip: true, value: old }; } // newer version already stored
+        if (data.deleted[tid] && data.deleted[tid] >= stamp) return { skip: true, value: null };
+        if (old && old.updated_at > stamp) { created = false; return { skip: true, value: old }; }
         created = !old;
         delete data.deleted[tid];
+        const wasDone = !!(old && old.done);
         const t = {
           id: tid, title: f.title, list: f.list || (old && old.list) || 'personal', date: f.date, done: f.done ?? false, done_at: f.done_at ?? null,
           priority: f.priority || (old && old.priority) || 'normal',
@@ -86,31 +99,53 @@ module.exports = async (req, res) => {
           original_date: f.original_date !== undefined ? f.original_date : old && f.date === old.date ? old.original_date ?? null : null,
           rollovers: f.rollovers ?? (old ? old.rollovers || 0 : 0), position: f.position ?? Date.now(), created_at: (upsert && validIso(b.created_at)) || (old && old.created_at) || now,
           updated_at: stamp, source: f.source || (old && old.source) || (upsert ? 'app' : 'api'),
+          repeat: f.repeat !== undefined ? f.repeat : (old && old.repeat) || null,
+          recurrence_id: f.recurrence_id !== undefined ? f.recurrence_id : (old && old.recurrence_id) || null,
         };
-        // Keep archived_at if the client or an older record already has it (archive membership is still derived from done_at).
         const archivedAt = validIso(b.archived_at) || (old && validIso(old.archived_at));
         if (archivedAt) t.archived_at = archivedAt;
+        if (f.repeat !== undefined) applyRepeatToTask(data, t, f.repeat, today);
+        else if (t.recurrence_id) applyRepeatToTask(data, t, undefined, today);
+        if (old && wasDone !== !!t.done && t.recurrence_id) onDoneChange(data, t, !!t.done, today);
         data.tasks[tid] = t;
         return t;
-      });
+      }, { today });
       if (!task) return json(res, 200, { task: null, deleted: true });
       return json(res, upsert ? 200 : created ? 201 : 200, { task });
     }
     if (req.method === 'PATCH') {
       if (!id || !UUID.test(id)) throw new Error('?id=<uuid> required');
-      const f = fields(readBody(req), { partial: true });
+      const b = readBody(req);
+      const f = fields(b, { partial: true, today });
       const task = await mutate(userId, (data) => {
         if (f.list) f.list = parseList(f.list, listSettings(data));
         const old = data.tasks[id];
         if (!old) return { skip: true, value: null };
+        const wasDone = !!old.done;
         const moved = f.date !== undefined && f.date !== old.date;
-        return (data.tasks[id] = { ...old, ...f, ...(moved ? { planned_date: f.planned_date !== undefined ? f.planned_date : f.date, original_date: f.original_date !== undefined ? f.original_date : null } : {}), updated_at: new Date().toISOString() });
-      });
+        const t = {
+          ...old, ...f,
+          ...(moved ? { planned_date: f.planned_date !== undefined ? f.planned_date : f.date, original_date: f.original_date !== undefined ? f.original_date : null } : {}),
+          updated_at: new Date().toISOString(),
+        };
+        if (f.repeat !== undefined) applyRepeatToTask(data, t, f.repeat, today);
+        else if (t.recurrence_id && (f.title !== undefined || f.list !== undefined || f.priority !== undefined)) {
+          applyRepeatToTask(data, t, undefined, today);
+        }
+        if (f.done !== undefined && wasDone !== !!t.done) onDoneChange(data, t, !!t.done, today);
+        return (data.tasks[id] = t);
+      }, { today });
       return task ? json(res, 200, { task }) : json(res, 404, { error: 'not found' });
     }
     if (req.method === 'DELETE') {
       if (!id || !UUID.test(id)) throw new Error('?id=<uuid> required');
-      await mutate(userId, (data) => { delete data.tasks[id]; data.deleted[id] = new Date().toISOString(); return true; });
+      await mutate(userId, (data) => {
+        const old = data.tasks[id];
+        if (old && old.recurrence_id) removeRecurrence(data, old.recurrence_id);
+        delete data.tasks[id];
+        data.deleted[id] = new Date().toISOString();
+        return true;
+      }, { today });
       return json(res, 200, { ok: true });
     }
     return json(res, 405, { error: 'method not allowed' });

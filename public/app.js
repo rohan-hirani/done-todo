@@ -221,7 +221,23 @@ function applyLists() {
   renderListSettings();
 }
 
-const taskSig = (t, key) => [t.title, t.done, t.date, t.priority, todayKey()].join('\u0001');
+const DOW_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+function repeatOf(t) { return t && t.repeat && t.repeat.freq ? t.repeat : null; }
+function repeatLabel(r) {
+  if (!r || !r.freq) return '';
+  if (r.freq === 'daily') return '↻ Daily';
+  if (r.freq === 'weekdays') return '↻ Weekdays';
+  if (r.freq === 'weekly') return '↻ ' + DOW_SHORT[(r.dow | 0) % 7];
+  if (r.freq === 'monthly') return '↻ Monthly';
+  return '';
+}
+function repeatKey(r) {
+  if (!r || !r.freq) return '';
+  if (r.freq === 'weekly') return `weekly:${r.dow | 0}`;
+  if (r.freq === 'monthly') return `monthly:${r.dom | 0 || 1}`;
+  return r.freq;
+}
+const taskSig = (t, key) => [t.title, t.done, t.date, t.priority, repeatKey(t.repeat), todayKey()].join('\u0001');
 function makeLi(t) {
   const li = document.createElement('li');
   li.className = 'task';
@@ -231,7 +247,7 @@ function makeLi(t) {
     <div class="task-in">
       <button class="check" role="checkbox" aria-checked="false" aria-label="Complete task">${ICON_CHECK}</button>
       <button type="button" class="prio-btn" aria-pressed="false" aria-label="Mark high priority" title="Toggle high priority">${ICON_FLAG}</button>
-      <div class="body"><span><span class="title" tabindex="0" role="button" aria-label="Edit task"></span></span><span class="due" hidden></span></div>
+      <div class="body"><span><span class="title" tabindex="0" role="button" aria-label="Edit task"></span></span><div class="meta-row"><span class="due" hidden></span><span class="repeat-tag" hidden></span></div></div>
       <button class="more" aria-haspopup="menu" aria-label="Move or delete task">${ICON_MORE}</button>
     </div>`;
   return li;
@@ -256,6 +272,8 @@ function updateLi(li, t, key) {
   due.hidden = !lbl; due.textContent = lbl;
   due.classList.toggle('soon', !!t.date && t.date <= todayKey());
   due.classList.toggle('overdue', !!t.date && t.date < todayKey());
+  const rt = $('.repeat-tag', li), rl = t.done ? '' : repeatLabel(repeatOf(t));
+  rt.hidden = !rl; rt.textContent = rl;
 }
 
 function render() {
@@ -494,6 +512,30 @@ function startEdit(li) {
 /* ───────────── move / delete menu ───────────── */
 const menu = $('#menu'), menuBack = $('#menuBackdrop');
 let menuId = null, menuReturn = null;
+function defaultDow(t) {
+  if (t && t.date) return fromKey(t.date).getDay();
+  return new Date().getDay();
+}
+function paintRepeatMenu(t) {
+  const r = repeatOf(t);
+  $$('#menuRepeat [data-repeat]').forEach((b) => {
+    const on = (!r && b.dataset.repeat === 'off') || (r && b.dataset.repeat === r.freq);
+    b.setAttribute('aria-checked', String(!!on));
+  });
+  const weekly = !!(r && r.freq === 'weekly');
+  $('#menuDows').hidden = !weekly;
+  const dow = weekly ? (r.dow | 0) : defaultDow(t);
+  $$('#menuDows [data-dow]').forEach((b) => b.setAttribute('aria-pressed', String(weekly && +b.dataset.dow === dow)));
+}
+function setTaskRepeat(id, repeat) {
+  const t = S.tasks[id]; if (!t) return;
+  const next = { ...t, repeat: repeat || null };
+  if (!repeat) next.recurrence_id = null;
+  put(next);
+  const label = repeatLabel(repeat);
+  toast(label ? `Repeats ${label.replace(/^↻\s*/, '')}` : 'Repeat off', { ms: 1400 });
+  buzz(8);
+}
 function openMenu(id, anchor) {
   menuId = id; menuReturn = anchor;
   const t0 = S.tasks[id];
@@ -501,13 +543,21 @@ function openMenu(id, anchor) {
   menu.hidden = false; menuBack.hidden = false;
   if (!isMobile()) {
     const r = anchor.getBoundingClientRect();
-    menu.style.left = Math.max(8, Math.min(innerWidth - 220, r.right - 210)) + 'px';
+    menu.style.left = Math.max(8, Math.min(innerWidth - 240, r.right - 230)) + 'px';
     const below = r.bottom + 8, h = menu.offsetHeight;
     menu.style.top = (below + h > innerHeight - 8 ? Math.max(8, r.top - h - 8) : below) + 'px';
   }
   const t = S.tasks[id];
   $('#menuDate').value = t && t.date || '';
   $('#menuPin').textContent = t && isHigh(t) ? 'Remove high priority' : 'Mark high priority';
+  paintRepeatMenu(t);
+  // Reposition after repeat section lays out
+  if (!isMobile()) {
+    const r = anchor.getBoundingClientRect();
+    const h = menu.offsetHeight;
+    const below = r.bottom + 8;
+    menu.style.top = (below + h > innerHeight - 8 ? Math.max(8, r.top - h - 8) : below) + 'px';
+  }
   $('button', menu).focus();
 }
 function closeMenu(refocus = true) {
@@ -536,8 +586,40 @@ function deleteWithUndo(id) {
   if (next && next.isConnected && !isMobile()) $('.title', next).focus({ preventScroll: true });
 }
 menu.addEventListener('click', (e) => {
+  if (!menuId) return;
+  const dowBtn = e.target.closest('#menuDows [data-dow]');
+  if (dowBtn) {
+    const id = menuId;
+    const dow = +dowBtn.dataset.dow;
+    setTaskRepeat(id, { freq: 'weekly', dow });
+    paintRepeatMenu(S.tasks[id]);
+    // Keep menu open so user can confirm day pills; close on second thought via backdrop
+    return;
+  }
+  const rep = e.target.closest('#menuRepeat [data-repeat]');
+  if (rep) {
+    const id = menuId;
+    const kind = rep.dataset.repeat;
+    if (kind === 'off') { setTaskRepeat(id, null); paintRepeatMenu(S.tasks[id]); return; }
+    if (kind === 'daily') { setTaskRepeat(id, { freq: 'daily' }); paintRepeatMenu(S.tasks[id]); return; }
+    if (kind === 'weekdays') { setTaskRepeat(id, { freq: 'weekdays' }); paintRepeatMenu(S.tasks[id]); return; }
+    if (kind === 'monthly') {
+      const t = S.tasks[id];
+      const dom = t && t.date ? Number(t.date.slice(8, 10)) : new Date().getDate();
+      setTaskRepeat(id, { freq: 'monthly', dom });
+      paintRepeatMenu(S.tasks[id]);
+      return;
+    }
+    if (kind === 'weekly') {
+      const t = S.tasks[id];
+      const dow = (repeatOf(t) && repeatOf(t).freq === 'weekly') ? (repeatOf(t).dow | 0) : defaultDow(t);
+      setTaskRepeat(id, { freq: 'weekly', dow });
+      paintRepeatMenu(S.tasks[id]);
+      return;
+    }
+  }
   const b = e.target.closest('button[data-act]');
-  if (!b || !menuId) return;
+  if (!b) return;
   const id = menuId; closeMenu(false); closeSwipe();
   const a = b.dataset.act;
   if (a === 'today') moveTo(id, todayKey());

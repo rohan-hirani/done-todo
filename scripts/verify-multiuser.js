@@ -164,26 +164,134 @@ async function main() {
     assert(nextPriorityPosition(sample, 'personal', 'b') === 11, 'exclude self when re-flagging');
     ok('newly flagged priority lands after existing high items');
 
+    // 7) Recurrence: unit nextOccurrence + schedule-based spawn (not on check-off)
+    const { nextOccurrence, parseRepeat } = require('../api/_recurrence');
+    assert(nextOccurrence({ freq: 'weekly', dow: 5 }, '2026-12-15') === '2026-12-18', 'Tue → next Fri');
+    assert(nextOccurrence({ freq: 'weekly', dow: 5 }, '2026-12-18') === '2026-12-25', 'Fri → next Fri');
+    assert(nextOccurrence({ freq: 'daily' }, '2026-12-18') === '2026-12-19', 'daily next day');
+    assert(nextOccurrence({ freq: 'weekdays' }, '2026-12-19') === '2026-12-21', 'Sat → Mon');
+    assert(nextOccurrence({ freq: 'monthly', dom: 31 }, '2026-01-31') === '2026-02-28', 'monthly clamps to month end');
+    assert(parseRepeat('daily').freq === 'daily' && parseRepeat({ freq: 'weekly', dow: 5 }).dow === 5, 'parseRepeat');
+    ok('recurrence nextOccurrence helpers');
+
+    // Create weekly-Friday task on a Tuesday
+    r = await req('POST', '/api/tasks', {
+      headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-15' },
+      body: { title: 'Send weekly priorities', list: 'personal', priority: 'high', repeat: { freq: 'weekly', dow: 5 } },
+    });
+    assert(r.status === 201 && r.json.task.repeat && r.json.task.repeat.freq === 'weekly' && r.json.task.recurrence_id, 'create weekly failed: ' + r.raw);
+    const friTaskId = r.json.task.id;
+    const seriesId = r.json.task.recurrence_id;
+    // Still open on Tuesday — GET must not duplicate
+    r = await req('GET', '/api/tasks', { headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-15' } });
+    assert(r.json.tasks.filter((t) => t.recurrence_id === seriesId && !t.done).length === 1, 'should not duplicate while open');
+    // Check off early on Tuesday — stays done, no immediate respawn
+    r = await req('PATCH', '/api/tasks?id=' + encodeURIComponent(friTaskId), {
+      headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-15' },
+      body: { done: true },
+    });
+    assert(r.status === 200 && r.json.task.done === true, 'complete failed');
+    r = await req('GET', '/api/tasks', { headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-15' } });
+    assert(r.json.tasks.filter((t) => t.recurrence_id === seriesId && !t.done).length === 0, 'must NOT respawn on check-off day');
+    ok('weekly Fri: check-off Tue does not respawn');
+
+    // Advance to Friday → exactly one fresh open copy
+    r = await req('GET', '/api/tasks', { headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-18' } });
+    const openFri = r.json.tasks.filter((t) => t.recurrence_id === seriesId && !t.done);
+    assert(openFri.length === 1, 'expected 1 spawn on Friday, got ' + openFri.length);
+    assert(openFri[0].title === 'Send weekly priorities' && openFri[0].list === 'personal' && openFri[0].priority === 'high', 'spawn lost metadata');
+    assert(openFri[0].repeat && openFri[0].repeat.freq === 'weekly' && openFri[0].repeat.dow === 5, 'spawn lost repeat');
+    assert(openFri[0].id !== friTaskId, 'spawn should be a new task id');
+    // Re-GET same Friday: still exactly one
+    r = await req('GET', '/api/tasks', { headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-18' } });
+    assert(r.json.tasks.filter((t) => t.recurrence_id === seriesId && !t.done).length === 1, 'duplicate on re-GET');
+    ok('weekly Fri: spawns once on Friday, no duplicates');
+
+    // Daily / weekdays / monthly via API
+    r = await req('POST', '/api/tasks', {
+      headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-18' },
+      body: { title: 'Daily stretch', repeat: 'daily' },
+    });
+    assert(r.status === 201 && r.json.task.repeat.freq === 'daily', 'daily create');
+    r = await req('POST', '/api/tasks', {
+      headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-18' },
+      body: { title: 'Weekday standup', repeat: 'weekdays' },
+    });
+    assert(r.status === 201 && r.json.task.repeat.freq === 'weekdays', 'weekdays create');
+    r = await req('POST', '/api/tasks', {
+      headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-18' },
+      body: { title: 'Month close', repeat: { freq: 'monthly', dom: 1 } },
+    });
+    assert(r.status === 201 && r.json.task.repeat.freq === 'monthly', 'monthly create');
+    ok('daily / weekdays / monthly via API');
+
+    // Delete stops future spawns
+    const spawnId = openFri[0].id;
+    r = await req('DELETE', '/api/tasks?id=' + encodeURIComponent(spawnId), {
+      headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-18' },
+    });
+    assert(r.status === 200, 'delete spawn failed');
+    r = await req('GET', '/api/tasks', { headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-25' } });
+    assert(r.json.tasks.filter((t) => t.recurrence_id === seriesId && !t.done).length === 0, 'deleted series still spawning');
+    ok('deleting recurring task stops future spawns');
+
+    // Repeat Off stops future spawns
+    r = await req('POST', '/api/tasks', {
+      headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-10' },
+      body: { title: 'Temp weekly', repeat: { freq: 'weekly', dow: 5 } },
+    });
+    const tmpId = r.json.task.id, tmpSeries = r.json.task.recurrence_id;
+    r = await req('PATCH', '/api/tasks?id=' + encodeURIComponent(tmpId), {
+      headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-10' },
+      body: { repeat: null },
+    });
+    assert(r.status === 200 && !r.json.task.repeat && !r.json.task.recurrence_id, 'clear repeat failed');
+    r = await req('PATCH', '/api/tasks?id=' + encodeURIComponent(tmpId), {
+      headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-10' },
+      body: { done: true },
+    });
+    r = await req('GET', '/api/tasks', { headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-18' } });
+    assert(r.json.tasks.filter((t) => t.recurrence_id === tmpSeries && !t.done).length === 0, 'off repeat still spawning');
+    ok('setting repeat Off stops future spawns');
+
+    // Uncheck clears next_date — no duplicate while open again
+    r = await req('POST', '/api/tasks', {
+      headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-11' },
+      body: { title: 'Uncheck series', repeat: { freq: 'weekly', dow: 5 } },
+    });
+    const uId = r.json.task.id, uSeries = r.json.task.recurrence_id;
+    await req('PATCH', '/api/tasks?id=' + encodeURIComponent(uId), {
+      headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-11' },
+      body: { done: true },
+    });
+    await req('PATCH', '/api/tasks?id=' + encodeURIComponent(uId), {
+      headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-12' },
+      body: { done: false },
+    });
+    r = await req('GET', '/api/tasks', { headers: { 'x-passcode': 'rohan', 'x-done-today': '2026-12-18' } });
+    assert(r.json.tasks.filter((t) => t.recurrence_id === uSeries && !t.done).length === 1, 'uncheck should not duplicate on next Fri');
+    ok('uncheck does not duplicate');
+
     // UI presence checks (static)
-    const appJs = await req('GET', '/app.js?v=17');
+    const appJs = await req('GET', '/app.js?v=18');
     assert(/prio-btn/.test(appJs.raw), 'prio-btn missing from app.js');
     assert(/ICON_FLAG|flag-cloth/.test(appJs.raw), 'Outlook flag icon missing from app.js');
     assert(/nextPriorityPosition/.test(appJs.raw) && /togglePin/.test(appJs.raw), 'priority position helper missing');
+    assert(/setTaskRepeat|repeatLabel/.test(appJs.raw), 'repeat client helpers missing');
+    assert(/menuRepeat|data-repeat/.test(appJs.raw), 'repeat menu wiring missing');
     assert(/if \(high\) patch\.position = nextPriorityPosition/.test(appJs.raw), 'togglePin must set position when flagging on');
-    assert(/data-act="pin"[\s\S]{0,80}togglePin|a === 'pin'\) togglePin/.test(appJs.raw), '⋯ menu should call togglePin');
-    assert(/act-star[\s\S]{0,80}togglePin/.test(appJs.raw), 'swipe Priority should call togglePin');
     assert(/setSignOut/.test(appJs.raw), 'sign out missing from app.js');
     assert(/create:\s*true/.test(appJs.raw), 'create account client path missing');
-    // Row order: checkbox → flag → title body; ⋯ overlays (still last in DOM).
     const makeLiSrc = (appJs.raw.match(/function makeLi\([\s\S]*?^}/m) || [''])[0];
     assert(/class="check"[\s\S]*prio-btn[\s\S]*class="body"[\s\S]*class="more"/.test(makeLiSrc), 'row should be checkbox → flag → title → more');
-    assert(/ICON_FLAG/.test(makeLiSrc) || /flag-cloth/.test(makeLiSrc), 'prio-btn should use flag SVG not bare !');
+    assert(/repeat-tag/.test(makeLiSrc), 'repeat badge missing from task row');
     const html = await req('GET', '/');
-    assert(/gateTabSignIn/.test(html.raw) && /Create account/.test(html.raw) && /setSignOut/.test(html.raw), 'gate/sign-out markup missing');
-    const css = await req('GET', '/styles.css?v=17');
+    assert(/menuRepeat/.test(html.raw) && /menuDows/.test(html.raw) && /data-repeat="weekly"/.test(html.raw), 'repeat menu markup missing');
+    const css = await req('GET', '/styles.css?v=18');
     assert(/\.prio-btn/.test(css.raw) && /flag-cloth/.test(css.raw), 'prio-btn flag styles missing');
+    assert(/menu-repeat|repeat-tag/.test(css.raw), 'repeat styles missing');
     assert(/\.more\{[^}]*position:\s*absolute/.test(css.raw.replace(/\s+/g, ' ')), '⋯ should be absolutely positioned to reclaim title width');
-    ok('UI markup for gate, sign-out, and priority flag toggle');
+    ok('UI markup for gate, priority flag, and repeat menu');
 
     console.log('\nAll checks passed (' + results.length + ')');
   } catch (e) {

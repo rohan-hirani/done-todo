@@ -111,6 +111,17 @@ function dayKey(offset = 0) {
   const d = new Date(Date.now() + offset * 86400000);
   return new Intl.DateTimeFormat('en-CA', { timeZone: TZ(), year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
 }
+/** Calendar "today" in APP_TZ; DONE_TODAY or x-done-today (DONE_DEV) override for tests. */
+function calendarToday(req) {
+  if (process.env.DONE_DEV && req) {
+    const h = req.headers && (req.headers['x-done-today'] || req.headers['X-Done-Today']);
+    const q = req.query && req.query.today;
+    const v = String(h || q || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return v;
+  }
+  if (process.env.DONE_TODAY && /^\d{4}-\d{2}-\d{2}$/.test(String(process.env.DONE_TODAY).trim())) return String(process.env.DONE_TODAY).trim();
+  return dayKey(0);
+}
 
 const nyDate = (iso) => new Intl.DateTimeFormat('en-CA', { timeZone: TZ(), year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(iso));
 const dayDiff = (a, b) => Math.round((Date.parse(b + 'T12:00:00Z') - Date.parse(a + 'T12:00:00Z')) / 86400000);
@@ -181,8 +192,12 @@ function parsePriority(v) {
 // One-time v9 migration: before v8, every task had a "day" (date) that auto-rolled forward; since v8 `date` is an
 // optional due date. Open tasks created before v8 get their old day cleared (kept in `pre_v9_date` for reference).
 const V8_CUTOFF = '2026-11-02T00:00:00.000Z';
-function normalize(data) {
+const { materializeRecurrences, ensureRecurrences } = require('./_recurrence');
+function normalize(data, today = calendarToday()) {
   let changed = false;
+  data.tasks = data.tasks || {};
+  data.deleted = data.deleted || {};
+  ensureRecurrences(data);
   const lists = listSettings(data);
   if (JSON.stringify(lists) !== JSON.stringify(data.lists)) { data.lists = lists; changed = true; }   // seed/repair list settings
   const ids = new Set(lists.map((l) => l.id));
@@ -204,9 +219,12 @@ function normalize(data) {
     // Timestamps: created_at (create) + done_at (complete). Never invent dates — UUID v4 ids encode no time.
     // Ensure done_at key exists (null when open) so every task has a stable shape; leave missing created_at alone.
     if (!('done_at' in t)) { t.done_at = null; changed = true; }
+    if (!('repeat' in t)) { t.repeat = null; changed = true; }
+    if (!('recurrence_id' in t)) { t.recurrence_id = null; changed = true; }
     // Preserve archived_at if a future/legacy writer set it; archive UI still derives membership from done_at.
     // No auto-rollover: `date` is a due date and stays put; past-due open tasks show as Overdue.
   }
+  if (materializeRecurrences(data, today)) changed = true;
   return changed;
 }
 
@@ -250,6 +268,7 @@ function emptyDoc(lists = STARTER_LISTS) {
     tasks: {},
     deleted: {},
     lists: lists.map((l, i) => ({ ...l, order: i })),
+    recurrences: {},
     migrations: { v9_due_dates: now },
   };
 }
@@ -305,34 +324,38 @@ async function load(userId = LEGACY_USER) {
       tasks: data.tasks || {},
       deleted: data.deleted || {},
       lists: data.lists || null,
+      recurrences: data.recurrences || {},
       migrations: data.migrations || {},
     },
     etag,
   };
 }
 
-async function mutate(userId, fn) {
+async function mutate(userId, fn, opts = {}) {
   // Back-compat: mutate(fn) treated as legacy store (should not be used by new callers).
-  if (typeof userId === 'function') { fn = userId; userId = LEGACY_USER; }
+  if (typeof userId === 'function') { opts = fn || {}; fn = userId; userId = LEGACY_USER; }
   const id = userId || LEGACY_USER;
+  const today = opts.today || calendarToday();
   if (process.env.DONE_DEV) {
     const data = memGet(id);
-    normalize(data);
+    const changed = !!normalize(data, today);
     const result = await fn(data);
-    if (!(result && result.skip)) memSet(id, data);
+    // Persist handler writes, or normalize/materialize changes even when the handler skips
+    // (GET uses skip so we don't rewrite the blob on every poll).
+    if (!(result && result.skip) || changed) memSet(id, data);
     return result && result.skip ? result.value : result;
   }
   for (let i = 0; i < 9; i++) {
     const { data, etag } = await load(id);
-    normalize(data);
+    const changed = !!normalize(data, today);
     const result = await fn(data);
-    if (result && result.skip) return result.value;
+    if (result && result.skip && !changed) return result.value;
     // prune old tombstones
     const cutoff = new Date(Date.now() - 90 * 86400000).toISOString();
     for (const k of Object.keys(data.deleted)) if (data.deleted[k] < cutoff) delete data.deleted[k];
     try {
       await putBlob(tasksPath(id), data, etag);
-      return result;
+      return result && result.skip ? result.value : result;
     } catch (e) {
       if (e instanceof BlobPreconditionFailedError || /precondition|etag/i.test(String(e && e.message))) { await new Promise((r) => setTimeout(r, 120 * (i + 1) + Math.random() * 150)); continue; }
       throw e;
@@ -388,7 +411,7 @@ async function authenticateUser(username, password) {
 
 function cors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', 'content-type, x-passcode, authorization');
+  res.setHeader('Access-Control-Allow-Headers', 'content-type, x-passcode, authorization, x-done-today');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Cache-Control', 'no-store');
 }
@@ -408,6 +431,6 @@ function readBody(req) {
 module.exports = {
   parsePriority, DEFAULT_LISTS, STARTER_LISTS, MAX_LISTS, HEX, SLUG, cleanName, slugify, uniqueSlug,
   listSettings, publicLists, parseList, passwordOk, setAuthCookie, clearAuthCookie, nyDate, dayDiff, dateOrNull,
-  normalize, authed, session, LEGACY_USER, configured, load, mutate, cors, json, readBody, parseDate, dayKey, UUID,
+  normalize, authed, session, LEGACY_USER, configured, load, mutate, cors, json, readBody, parseDate, dayKey, calendarToday, UUID,
   createAccount, authenticateUser, validateUsername, validatePassword, normalizeUsername,
 };
