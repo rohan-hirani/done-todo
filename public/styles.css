@@ -93,14 +93,24 @@ h1{font-size:22px;font-weight:800;letter-spacing:-.03em;margin:0}
 .task.done .check .fill{transform:scale(1)}
 .task.done .check .tick{stroke-dashoffset:0}
 .task.pop .check svg{animation:pop .5s var(--ease)}
-.body{flex:1;min-width:0;padding:11px 0 10px;display:flex;flex-direction:column;gap:2px}
+.body{flex:1;min-width:0;padding:11px 4px 10px 0;display:flex;flex-direction:column;gap:2px}
 .title{display:inline;position:relative;align-self:flex-start;word-break:break-word;cursor:text;font-size:16.5px;line-height:1.35;color:var(--ink);transition:color .35s;background:linear-gradient(currentColor,currentColor) no-repeat 0 .72em/0% 1.6px;transition:color .35s,background-size .4s var(--ease)}
 .task.done .title{color:var(--muted);background-size:100% 1.6px}
 .edit{width:100%;font:inherit;font-size:16.5px;line-height:1.35;border:0;border-radius:8px;background:var(--hover);color:inherit;padding:2px 6px;margin:-2px -6px;outline:2px solid var(--blue)}
-.more{flex:none;width:36px;height:44px;display:grid;place-items:center;color:var(--muted);opacity:0;border-radius:10px;transition:opacity .15s}
-.task:hover .more,.more:focus-visible,.task:focus-within .more{opacity:1}
-@media (hover:none){.more{opacity:.55}}
-.more svg{width:20px;height:20px}
+/* ⋯ overlays the title edge so it does not reserve a permanent right column */
+.more{position:absolute;right:2px;top:2px;z-index:2;width:36px;height:40px;display:grid;place-items:center;color:var(--muted);opacity:0;pointer-events:none;border:0;border-radius:10px;background:transparent;cursor:pointer;transition:opacity .15s,background .15s,color .15s}
+.more::before{content:"";position:absolute;inset:0 auto 0 -18px;width:54px;border-radius:10px;background:linear-gradient(to right,transparent,var(--surface) 42%);opacity:0;transition:opacity .15s;pointer-events:none;z-index:-1}
+.task:hover .more::before,.task:focus-within .more::before,.more:focus-visible::before{opacity:1;background:linear-gradient(to right,transparent,var(--hover) 42%)}
+.task:hover .more,.more:focus-visible,.task:focus-within .more{opacity:1;pointer-events:auto;background:var(--hover);color:var(--ink)}
+@media (hover:none){
+  /* Compact trailing pad so text clears the overlaid ⋯ (still far less than a reserved flex column). */
+  .body{padding-right:22px}
+  .more{right:0;width:32px;opacity:.5;pointer-events:auto;background:transparent}
+  .more::before{opacity:1;inset:0 auto 0 -14px;width:46px;background:linear-gradient(to right,transparent,var(--surface) 40%)}
+  .task:hover .more,.task:focus-within .more{background:transparent;color:var(--muted)}
+  .task:hover .more::before,.task:focus-within .more::before{background:linear-gradient(to right,transparent,var(--surface) 40%)}
+}
+.more svg{width:20px;height:20px;position:relative}
 .task.dragging{opacity:.25}
 .drag-ghost{position:fixed;z-index:60;left:0;top:0;margin:0;pointer-events:none;background:var(--surface);border-radius:14px;box-shadow:0 18px 40px -10px rgba(0,0,0,.3);transform-origin:20% 50%;list-style:none}
 .task.removing{animation:out .25s var(--ease) forwards}
@@ -178,7 +188,7 @@ kbd{font:600 12.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(-
 /* ───────── v2: swipe rows, capture, focus view ───────── */
 .task{display:block;padding:0;overflow:hidden;background:var(--surface)}
 .task:hover{background:var(--surface)}
-.task-in{position:relative;z-index:1;display:flex;align-items:flex-start;gap:4px;padding:2px 4px 2px 6px;background:var(--surface);transition:transform .28s var(--ease),background .15s;will-change:transform}
+.task-in{position:relative;z-index:1;display:flex;align-items:flex-start;gap:2px;padding:2px 6px 2px 6px;background:var(--surface);transition:transform .28s var(--ease),background .15s;will-change:transform}
 .task:hover .task-in{background:var(--hover)}
 .task.swiping .task-in{transition:none}
 .swipe-done{position:absolute;inset:0;background:var(--ok);color:#fff;display:flex;align-items:center;padding-left:22px;font-weight:800;gap:8px;opacity:0;transition:opacity .15s}
@@ -188,21 +198,21 @@ kbd{font:600 12.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(-
 .swipe-actions button{flex:1;display:grid;place-items:center;color:#fff;font-size:12.5px;font-weight:800;gap:2px;align-content:center}
 .swipe-actions svg{width:22px;height:22px}
 .swipe-actions .act-star{background:var(--red)}.swipe-actions .act-move{background:var(--blue)}.swipe-actions .act-del{background:var(--red)}
-/* One-tap priority flag: right side next to ⋯ — left stays checkbox + title only */
-.prio-btn{flex:none;align-self:flex-start;display:inline-flex;align-items:center;justify-content:center;width:36px;height:44px;margin:0;padding:0;border:0;border-radius:10px;background:transparent;color:var(--muted);opacity:.4;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;transition:opacity .15s,color .15s,background .15s,transform .12s}
-.prio-btn svg.flag{width:17px;height:17px;display:block}
+/* One-tap priority flag: between checkbox and title */
+.prio-btn{flex:none;align-self:flex-start;display:inline-flex;align-items:center;justify-content:center;width:28px;height:44px;margin:0 0 0 -4px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--muted);opacity:.4;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;transition:opacity .15s,color .15s,background .15s,transform .12s}
+.prio-btn svg.flag{width:15px;height:15px;display:block}
 .prio-btn .flag-cloth{fill:none;transition:fill .12s}
-.prio-btn:hover,.prio-btn:focus-visible{opacity:.75;background:var(--hover);outline:0;color:var(--ink)}
+.prio-btn:hover,.prio-btn:focus-visible{opacity:.8;background:var(--hover);outline:0;color:var(--ink)}
 .prio-btn:active{transform:scale(.9)}
 .task.high .prio-btn{opacity:1;color:var(--red)}
 .task.high .prio-btn .flag-cloth{fill:currentColor}
 .task.high .prio-btn:hover,.task.high .prio-btn:focus-visible{background:color-mix(in srgb,var(--red) 12%,transparent);color:var(--red)}
 .task.high:not(.done) .title{font-weight:650}
 .task.high.done .prio-btn{opacity:.45}
-.task.done .prio-btn{opacity:.28}
+.task.done .prio-btn{opacity:.3}
 @media (hover:hover) and (pointer:fine){
-  .prio-btn{opacity:.28}
-  .task:hover .prio-btn,.task:focus-within .prio-btn,.prio-btn:focus-visible{opacity:.6}
+  .prio-btn{opacity:.3}
+  .task:hover .prio-btn,.task:focus-within .prio-btn,.prio-btn:focus-visible{opacity:.65}
   .task.high .prio-btn,.task.high:hover .prio-btn,.task.high:focus-within .prio-btn{opacity:1}
 }
 .title{min-height:24px}
@@ -290,7 +300,7 @@ body.capturing .cap-backdrop{opacity:1;pointer-events:auto}
   .view-overview .list{overflow:visible;flex:none}
   .view-overview .more-days{align-self:center}
   .view-overview .day.today .hero{display:none}
-  .task-in{padding-right:8px}
+  .task-in{padding-right:4px}
 }
 
 /* v4: voice recording states */
@@ -482,8 +492,9 @@ img,svg{-webkit-user-drag:none}
 .top{position:relative;z-index:20;padding-right:max(16px,env(safe-area-inset-right))}
 /* 44px minimum touch targets */
 .icon-btn{min-width:44px;height:44px}
-.more{width:44px}
+.more{width:40px;height:44px}
 .check{width:44px;margin-left:-10px}
+.prio-btn{width:30px;height:44px}
 .qa-mic{width:44px;height:44px;margin-right:-4px}
 .set-list .grip{width:44px}
 .arch-btn{min-height:44px;padding:0 18px;display:flex;align-items:center}

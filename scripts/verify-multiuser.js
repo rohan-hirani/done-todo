@@ -165,7 +165,7 @@ async function main() {
     ok('newly flagged priority lands after existing high items');
 
     // UI presence checks (static)
-    const appJs = await req('GET', '/app.js?v=16');
+    const appJs = await req('GET', '/app.js?v=17');
     assert(/prio-btn/.test(appJs.raw), 'prio-btn missing from app.js');
     assert(/ICON_FLAG|flag-cloth/.test(appJs.raw), 'Outlook flag icon missing from app.js');
     assert(/nextPriorityPosition/.test(appJs.raw) && /togglePin/.test(appJs.raw), 'priority position helper missing');
@@ -174,15 +174,15 @@ async function main() {
     assert(/act-star[\s\S]{0,80}togglePin/.test(appJs.raw), 'swipe Priority should call togglePin');
     assert(/setSignOut/.test(appJs.raw), 'sign out missing from app.js');
     assert(/create:\s*true/.test(appJs.raw), 'create account client path missing');
-    // Priority control sits after .body and before .more (right side), so left stays checkbox + title.
+    // Row order: checkbox → flag → title body; ⋯ overlays (still last in DOM).
     const makeLiSrc = (appJs.raw.match(/function makeLi\([\s\S]*?^}/m) || [''])[0];
-    assert(/class="body"[\s\S]*prio-btn[\s\S]*class="more"/.test(makeLiSrc), 'prio-btn should be on the right next to ⋯');
-    assert(!/prio-btn[\s\S]*class="body"/.test(makeLiSrc), 'prio-btn should not precede body (left indent)');
+    assert(/class="check"[\s\S]*prio-btn[\s\S]*class="body"[\s\S]*class="more"/.test(makeLiSrc), 'row should be checkbox → flag → title → more');
     assert(/ICON_FLAG/.test(makeLiSrc) || /flag-cloth/.test(makeLiSrc), 'prio-btn should use flag SVG not bare !');
     const html = await req('GET', '/');
     assert(/gateTabSignIn/.test(html.raw) && /Create account/.test(html.raw) && /setSignOut/.test(html.raw), 'gate/sign-out markup missing');
-    const css = await req('GET', '/styles.css?v=16');
+    const css = await req('GET', '/styles.css?v=17');
     assert(/\.prio-btn/.test(css.raw) && /flag-cloth/.test(css.raw), 'prio-btn flag styles missing');
+    assert(/\.more\{[^}]*position:\s*absolute/.test(css.raw.replace(/\s+/g, ' ')), '⋯ should be absolutely positioned to reclaim title width');
     ok('UI markup for gate, sign-out, and priority flag toggle');
 
     console.log('\nAll checks passed (' + results.length + ')');

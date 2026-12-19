@@ -230,8 +230,8 @@ function makeLi(t) {
     <div class="swipe-actions"><button class="act-star" aria-label="Toggle high priority">${I_BANG}<span>Priority</span></button><button class="act-move" aria-label="Move">${I_MOVE}<span>Move</span></button><button class="act-del" aria-label="Delete">${I_TRASH}<span>Delete</span></button></div>
     <div class="task-in">
       <button class="check" role="checkbox" aria-checked="false" aria-label="Complete task">${ICON_CHECK}</button>
-      <div class="body"><span><span class="title" tabindex="0" role="button" aria-label="Edit task"></span></span><span class="due" hidden></span></div>
       <button type="button" class="prio-btn" aria-pressed="false" aria-label="Mark high priority" title="Toggle high priority">${ICON_FLAG}</button>
+      <div class="body"><span><span class="title" tabindex="0" role="button" aria-label="Edit task"></span></span><span class="due" hidden></span></div>
       <button class="more" aria-haspopup="menu" aria-label="Move or delete task">${ICON_MORE}</button>
     </div>`;
   return li;
