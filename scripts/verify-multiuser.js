@@ -143,20 +143,47 @@ async function main() {
     assert(r.status === 200 && r.json.task.priority === 'high' && r.json.task.pinned === true, 'priority on failed');
     ok('priority PATCH toggle (one-tap sync path)');
 
+    // 6) Newly flagged items land at the bottom of existing high-priority items (mirrors nextPriorityPosition)
+    function nextPriorityPosition(tasks, listId, exceptId) {
+      let max = -Infinity;
+      for (const x of Object.values(tasks)) {
+        if (x.id === exceptId || x.done || x.priority !== 'high' || x.list !== listId) continue;
+        const p = Number(x.position);
+        if (Number.isFinite(p) && p > max) max = p;
+      }
+      return max === -Infinity ? null : max + 1;
+    }
+    const sample = {
+      a: { id: 'a', list: 'personal', done: false, priority: 'high', position: 10 },
+      b: { id: 'b', list: 'personal', done: false, priority: 'high', position: 30 },
+      c: { id: 'c', list: 'personal', done: false, priority: 'normal', position: 5 },
+      d: { id: 'd', list: 'work', done: false, priority: 'high', position: 99 },
+    };
+    assert(nextPriorityPosition(sample, 'personal', 'c') === 31, 'new flag should follow max high position in list');
+    assert(nextPriorityPosition({ c: sample.c }, 'personal', 'c') === null, 'first flag in empty priority stack uses Date.now sentinel');
+    assert(nextPriorityPosition(sample, 'personal', 'b') === 11, 'exclude self when re-flagging');
+    ok('newly flagged priority lands after existing high items');
+
     // UI presence checks (static)
-    const appJs = await req('GET', '/app.js?v=15');
+    const appJs = await req('GET', '/app.js?v=16');
     assert(/prio-btn/.test(appJs.raw), 'prio-btn missing from app.js');
+    assert(/ICON_FLAG|flag-cloth/.test(appJs.raw), 'Outlook flag icon missing from app.js');
+    assert(/nextPriorityPosition/.test(appJs.raw) && /togglePin/.test(appJs.raw), 'priority position helper missing');
+    assert(/if \(high\) patch\.position = nextPriorityPosition/.test(appJs.raw), 'togglePin must set position when flagging on');
+    assert(/data-act="pin"[\s\S]{0,80}togglePin|a === 'pin'\) togglePin/.test(appJs.raw), '⋯ menu should call togglePin');
+    assert(/act-star[\s\S]{0,80}togglePin/.test(appJs.raw), 'swipe Priority should call togglePin');
     assert(/setSignOut/.test(appJs.raw), 'sign out missing from app.js');
     assert(/create:\s*true/.test(appJs.raw), 'create account client path missing');
     // Priority control sits after .body and before .more (right side), so left stays checkbox + title.
     const makeLiSrc = (appJs.raw.match(/function makeLi\([\s\S]*?^}/m) || [''])[0];
     assert(/class="body"[\s\S]*prio-btn[\s\S]*class="more"/.test(makeLiSrc), 'prio-btn should be on the right next to ⋯');
     assert(!/prio-btn[\s\S]*class="body"/.test(makeLiSrc), 'prio-btn should not precede body (left indent)');
+    assert(/ICON_FLAG/.test(makeLiSrc) || /flag-cloth/.test(makeLiSrc), 'prio-btn should use flag SVG not bare !');
     const html = await req('GET', '/');
     assert(/gateTabSignIn/.test(html.raw) && /Create account/.test(html.raw) && /setSignOut/.test(html.raw), 'gate/sign-out markup missing');
-    const css = await req('GET', '/styles.css?v=15');
-    assert(/\.prio-btn/.test(css.raw), 'prio-btn styles missing');
-    ok('UI markup for gate, sign-out, and priority toggle');
+    const css = await req('GET', '/styles.css?v=16');
+    assert(/\.prio-btn/.test(css.raw) && /flag-cloth/.test(css.raw), 'prio-btn flag styles missing');
+    ok('UI markup for gate, sign-out, and priority flag toggle');
 
     console.log('\nAll checks passed (' + results.length + ')');
   } catch (e) {

@@ -156,6 +156,8 @@ const I_PEN = '<svg class="pen" viewBox="0 0 24 24" aria-hidden="true"><path d="
 const I_MIC = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>';
 const I_GRIP = '<svg viewBox="0 0 24 24" aria-hidden="true"><g fill="currentColor"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></g></svg>';
 const I_BANG = '<svg viewBox="0 0 24 24"><path d="M12 4.5v10" stroke="currentColor" stroke-width="3" stroke-linecap="round"/><circle cx="12" cy="19.2" r="1.8" fill="currentColor"/></svg>';
+// Outlook-style flag for the right-side priority toggle (outline when off, filled when .task.high).
+const ICON_FLAG = '<svg class="flag" viewBox="0 0 24 24" aria-hidden="true"><path class="flag-pole" d="M6 3.5v17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"/><path class="flag-cloth" d="M6.85 4.1h10.4l-2.55 4.05 2.55 4.05H6.85z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/></svg>';
 const I_MOVE = '<svg viewBox="0 0 24 24"><path d="M4 12h14m-5-5l5 5-5 5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const I_TRASH = '<svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2m-6 0l1 12h6l1-12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const I_OK = '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -229,7 +231,7 @@ function makeLi(t) {
     <div class="task-in">
       <button class="check" role="checkbox" aria-checked="false" aria-label="Complete task">${ICON_CHECK}</button>
       <div class="body"><span><span class="title" tabindex="0" role="button" aria-label="Edit task"></span></span><span class="due" hidden></span></div>
-      <button type="button" class="prio-btn" aria-pressed="false" aria-label="Mark high priority" title="Toggle high priority">!</button>
+      <button type="button" class="prio-btn" aria-pressed="false" aria-label="Mark high priority" title="Toggle high priority">${ICON_FLAG}</button>
       <button class="more" aria-haspopup="menu" aria-label="Move or delete task">${ICON_MORE}</button>
     </div>`;
   return li;
@@ -432,10 +434,22 @@ function allDone() {
   const msgs = ['Clear day. Nicely done.', 'All done for today. Go enjoy it.', 'Zero left. Beautiful.', 'That’s everything. Well played.'];
   toast(msgs[Math.floor(Math.random() * msgs.length)], { big: true, ms: 4200 });
 }
-function togglePin(id) {   // high-priority toggle (no cap)
+// Newly flagged tasks go after the last open high-priority item in the same list (bottom of the priority stack).
+function nextPriorityPosition(listId, exceptId) {
+  let max = -Infinity;
+  for (const x of Object.values(S.tasks)) {
+    if (x.id === exceptId || x.done || !isHigh(x) || listOf(x) !== listId) continue;
+    const p = Number(x.position);
+    if (Number.isFinite(p) && p > max) max = p;
+  }
+  return max === -Infinity ? Date.now() : max + 1;
+}
+function togglePin(id) {   // high-priority toggle (no cap); also used by ⋯ menu + swipe Priority
   const t = S.tasks[id]; if (!t) return;
   const high = !isHigh(t);
-  put({ ...t, priority: high ? 'high' : 'normal', pinned: high });
+  const patch = { ...t, priority: high ? 'high' : 'normal', pinned: high };
+  if (high) patch.position = nextPriorityPosition(listOf(t), id);
+  put(patch);
   buzz(8);
   toast(high ? 'High priority' : 'Normal priority', { ms: 1100 });
 }
