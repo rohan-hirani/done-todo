@@ -54,10 +54,14 @@ export async function record({ onLevel, onTick, silenceMs = 1500, maxMs = 58000,
 
 /* ───────── backend A: Groq Whisper through our API route ───────── */
 const PROBE_KEY = 'done:stt-groq';
+function sessionHeaders() {
+  try { return (typeof window !== 'undefined' && window.__doneAuthHeaders) ? (window.__doneAuthHeaders() || {}) : {}; }
+  catch { return {}; }
+}
 export async function groqAvailable() {
   try { const c = JSON.parse(localStorage.getItem(PROBE_KEY)); if (c && Date.now() - c.t < 6 * 3600e3) return c.v; } catch {}
   try {
-    const r = await fetch('/api/transcribe', { cache: 'no-store' });
+    const r = await fetch('/api/transcribe', { cache: 'no-store', headers: { ...sessionHeaders() } });
     const v = r.ok && !!(await r.json()).available;
     localStorage.setItem(PROBE_KEY, JSON.stringify({ v, t: Date.now() }));
     return v;
@@ -65,7 +69,11 @@ export async function groqAvailable() {
 }
 const toBase64 = (blob) => new Promise((res, rej) => { const f = new FileReader(); f.onload = () => res(String(f.result).split(',')[1] || ''); f.onerror = rej; f.readAsDataURL(blob); });
 async function viaGroq(blob) {
-  const r = await fetch('/api/transcribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ audio: await toBase64(blob), mime: blob.type }) });
+  const r = await fetch('/api/transcribe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...sessionHeaders() },
+    body: JSON.stringify({ audio: await toBase64(blob), mime: blob.type }),
+  });
   if (r.status === 501 || r.status === 404) { localStorage.setItem(PROBE_KEY, JSON.stringify({ v: false, t: Date.now() })); const e = new Error('groq unavailable'); e.code = 'unavailable'; throw e; }
   if (!r.ok) { const e = new Error((await r.json().catch(() => ({}))).error || 'transcription failed'); e.code = 'failed'; throw e; }
   return (await r.json()).text || '';

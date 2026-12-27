@@ -87,14 +87,20 @@ module.exports = async (req, res) => {
         }
         const old = data.tasks[tid];
         if (data.deleted[tid] && data.deleted[tid] >= stamp) return { skip: true, value: null };
-        // Stale write: another device saved a newer revision — tell the client to resync
-        // instead of silently dropping the update (lost-update under concurrent editors).
-        if (old && old.updated_at > stamp) {
-          const err = new Error('conflict'); err.status = 409; err.task = old; throw err;
+        // Optimistic concurrency: prefer prev_updated_at (version the client loaded) so clock
+        // skew cannot discard a device's own fresher edit. Fall back to updated_at compare for older clients.
+        const prev = validIso(b.prev_updated_at) || validIso(b.base_updated_at);
+        if (old && prev && old.updated_at !== prev) {
+          const err = new Error('revision'); err.status = 409; err.code = 'revision'; err.task = old; throw err;
+        }
+        if (old && !prev && old.updated_at > stamp) {
+          const err = new Error('revision'); err.status = 409; err.code = 'revision'; err.task = old; throw err;
         }
         created = !old;
         delete data.deleted[tid];
         const wasDone = !!(old && old.done);
+        // Server clock for updated_at — avoids cross-device clock skew fighting.
+        const writeStamp = now;
         const t = {
           id: tid, title: f.title, list: f.list || (old && old.list) || 'personal', date: f.date, done: f.done ?? false, done_at: f.done_at ?? null,
           priority: f.priority || (old && old.priority) || 'normal',
@@ -102,7 +108,7 @@ module.exports = async (req, res) => {
           planned_date: f.planned_date !== undefined ? f.planned_date : old ? (f.date !== old.date ? f.date : old.planned_date ?? f.date) : f.date,
           original_date: f.original_date !== undefined ? f.original_date : old && f.date === old.date ? old.original_date ?? null : null,
           rollovers: f.rollovers ?? (old ? old.rollovers || 0 : 0), position: f.position ?? Date.now(), created_at: (upsert && validIso(b.created_at)) || (old && old.created_at) || now,
-          updated_at: stamp, source: f.source || (old && old.source) || (upsert ? 'app' : 'api'),
+          updated_at: writeStamp, source: f.source || (old && old.source) || (upsert ? 'app' : 'api'),
           repeat: f.repeat !== undefined ? f.repeat : (old && old.repeat) || null,
           recurrence_id: f.recurrence_id !== undefined ? f.recurrence_id : (old && old.recurrence_id) || null,
         };
@@ -154,7 +160,14 @@ module.exports = async (req, res) => {
     }
     return json(res, 405, { error: 'method not allowed' });
   } catch (e) {
-    if (e.status === 409) return json(res, 409, { error: e.message || 'conflict', task: e.task || null });
+    if (e.status === 409) {
+      // revision = stale task version (has task); bare "write conflict" = blob ETag retry
+      return json(res, 409, {
+        error: e.message || 'conflict',
+        code: e.code || (e.task ? 'revision' : 'write_conflict'),
+        task: e.task || null,
+      });
+    }
     return json(res, 400, { error: e.message });
   }
 };

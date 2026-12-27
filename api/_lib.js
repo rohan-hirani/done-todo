@@ -30,9 +30,16 @@ function passcodeFrom(req) {
   if (bearer && passwordOk(bearer)) return bearer;
   return '';
 }
-function sessionTokenFrom(req) {
+/** Raw x-done-session header when present (including invalid values). */
+function doneSessionHeader(req) {
   const h = req.headers['x-done-session'];
-  if (h) return String(h).trim();
+  if (h === undefined || h === null) return null;
+  const s = String(h).trim();
+  return s === '' ? null : s;
+}
+function sessionTokenFrom(req) {
+  const h = doneSessionHeader(req);
+  if (h) return h;
   const a = req.headers.authorization || '';
   const bearer = a.replace(/^Bearer\s+/i, '').trim();
   // A v2 session token is "base64url.hmacHex" — never treat a raw passcode as a session.
@@ -81,6 +88,7 @@ function parseSessionCookie(raw) {
  *  1) x-passcode / Bearer APP_PASSCODE → always legacy (scheduled jobs, assistants)
  *  2) x-done-session (or Bearer session token) → that account (multi-account / multi-device)
  *  3) done_auth cookie → active cookie session
+ * If x-done-session is present but invalid, returns null (401) — never falls back to the cookie.
  * Sessions are HMAC-signed and not stored server-side, so many devices can stay signed
  * into the same account; clearing a cookie/token on one device never revokes the others.
  * @returns {{ userId: string } | null}
@@ -88,8 +96,16 @@ function parseSessionCookie(raw) {
 function session(req) {
   const pass = passcodeFrom(req);
   if (pass && passwordOk(pass)) return { userId: LEGACY_USER };
-  const fromHeader = parseSessionCookie(sessionTokenFrom(req));
-  if (fromHeader) return fromHeader;
+  const explicit = doneSessionHeader(req);
+  if (explicit !== null) {
+    // Present but invalid → reject; do not silently use another account's cookie.
+    return parseSessionCookie(explicit);
+  }
+  const a = req.headers.authorization || '';
+  const bearer = a.replace(/^Bearer\s+/i, '').trim();
+  if (bearer && bearer.includes('.') && !passwordOk(bearer)) {
+    return parseSessionCookie(bearer);
+  }
   return parseSessionCookie(cookieFrom(req));
 }
 function authed(req) { return !!session(req); }

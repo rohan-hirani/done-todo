@@ -15,8 +15,17 @@ const isMobile = () => matchMedia('(max-width:760px)').matches;
 
 /* ───────────── multi-account sessions (device-local) ───────────── */
 // Each signed-in account keeps its own cache key and session token on this browser.
-// The switcher list is never stored on the server, so a shared account like "wedding"
+// The switcher list is never stored on the server, so a shared family/team account
 // cannot see which other accounts were used on the same phone.
+//
+// tabUserId pins this tab to one account. It never silently falls back to another
+// account when a session is removed — only explicit switch/sign-in/sign-out change it.
+let tabUserId = null;
+let accountGen = 0;          // bumped on every account change; sync abandons stale awaits
+let accountSwitchLock = false;
+let upgradePending = false;  // cookie→token upgrade waiting for network
+let toastEpoch = 0;
+
 function accountLabel(userId) {
   if (!userId || userId === 'legacy') return 'Main';
   return String(userId);
@@ -56,7 +65,8 @@ function forgetAccount(userId) {
   writeSessions(map);
   try { localStorage.removeItem(cacheKey(userId)); localStorage.removeItem(statsKey(userId)); } catch {}
 }
-function activeUserId() {
+/** Boot-only: pick initial tab account from sessionStorage / last-used / first session. */
+function resolveBootUser() {
   try {
     const tab = sessionStorage.getItem(ACTIVE_SS);
     if (tab && readSessions()[tab]) return tab;
@@ -68,16 +78,30 @@ function activeUserId() {
   const list = sessionList();
   return list.length ? list[list.length - 1].userId : null;
 }
-function setActiveUser(userId) {
-  if (!userId) return;
-  try { sessionStorage.setItem(ACTIVE_SS, userId); } catch {}
-  try { localStorage.setItem(LAST_LS, userId); } catch {}
+function activeUserId() { return tabUserId; }
+function pinTabUser(userId) {
+  tabUserId = userId || null;
+  accountGen += 1;
+  try {
+    if (userId) sessionStorage.setItem(ACTIVE_SS, userId);
+    else sessionStorage.removeItem(ACTIVE_SS);
+  } catch {}
+  try {
+    if (userId) localStorage.setItem(LAST_LS, userId);
+  } catch {}
 }
 function activeToken() {
-  const id = activeUserId();
-  const rec = id && readSessions()[id];
+  const id = tabUserId;
+  if (!id) return '';
+  const rec = readSessions()[id];
   return rec && rec.token ? rec.token : '';
 }
+function authHeaders() {
+  const token = activeToken();
+  return token ? { 'x-done-session': token } : {};
+}
+// voice.js and other modules read this for /api/transcribe
+window.__doneAuthHeaders = authHeaders;
 
 /* ───────────── state ───────────── */
 // High priority replaced the old "Top 3" star: pinned tasks become priority "high"; `pinned` is kept as a mirror.
@@ -108,21 +132,22 @@ function emptyState(saved = {}) {
     mode: 'local',
   };
 }
-// Migrate pre-multi-account cache into the active user's namespace once.
+pinTabUser(resolveBootUser());
+// Migrate pre-multi-account cache into the pinned user's namespace once.
 (function migrateLegacyCache() {
   let legacy = null;
   try { legacy = localStorage.getItem(LS_LEGACY); } catch { return; }
   if (!legacy) return;
-  const uid = activeUserId();
+  const uid = tabUserId;
   if (!uid) return;
   try {
     if (!localStorage.getItem(cacheKey(uid))) localStorage.setItem(cacheKey(uid), legacy);
     localStorage.removeItem(LS_LEGACY);
   } catch {}
 })();
-const S = emptyState(loadCache(activeUserId()));
+const S = emptyState(loadCache(tabUserId));
 function persist() {
-  const uid = activeUserId();
+  const uid = tabUserId;
   if (!uid) return;
   localStorage.setItem(cacheKey(uid), JSON.stringify({
     tasks: S.tasks, queue: S.queue, muted: S.muted, haptics: S.haptics,
@@ -140,6 +165,29 @@ function adoptState(saved) {
   S.days = next.days;
   S.lists = next.lists;
   S.mode = 'local';
+}
+function clearActiveMemory() {
+  S.tasks = {};
+  S.queue = [];
+  S.lists = null;
+}
+function invalidatePendingUi() {
+  toastEpoch += 1;
+  clearTimeout(toastTimer);
+  const el = $('#toast');
+  if (el) { el.classList.remove('show'); el.textContent = ''; }
+  try { closeMenu(false); } catch {}
+  try { closeSwipe(); } catch {}
+  for (const li of $$('.task.editing')) {
+    const inp = $('.edit', li);
+    if (!inp) continue;
+    const span = $('.title', li);
+    inp.remove();
+    if (span) span.hidden = false;
+    li.classList.remove('editing');
+    const t = S.tasks[li.dataset.id];
+    if (span && t) span.textContent = t.title;
+  }
 }
 const buzz = (p) => { if (S.haptics && navigator.vibrate && (!navigator.userActivation || navigator.userActivation.hasBeenActive)) navigator.vibrate(p); };
 
@@ -194,7 +242,11 @@ const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx
 const nowIso = () => new Date().toISOString();
 
 function put(task) {
+  const prev = S.tasks[task.id];
+  const prevUpdated = prev && prev.updated_at ? prev.updated_at : null;
   task.updated_at = nowIso();
+  if (prevUpdated) task.prev_updated_at = prevUpdated;
+  else delete task.prev_updated_at;
   S.tasks[task.id] = task;
   S.queue = S.queue.filter((q) => !(q.t === 'put' && q.task.id === task.id));
   S.queue.push({ t: 'put', task: { ...task } });
@@ -579,13 +631,23 @@ function togglePin(id) {   // high-priority toggle (no cap); also used by ⋯ me
 let toastTimer;
 function toast(msg, { action, onAction, ms = 4000, big = false } = {}) {
   const el = $('#toast');
+  const epoch = toastEpoch;
   el.className = 'toast' + (big ? ' big' : '');
   el.textContent = msg;
-  if (action) { const b = document.createElement('button'); b.textContent = action; b.onclick = () => { onAction(); el.classList.remove('show'); }; el.appendChild(b); }
+  if (action) {
+    const b = document.createElement('button');
+    b.textContent = action;
+    b.onclick = () => {
+      if (epoch !== toastEpoch) return; // account switched — do not apply undo to the wrong account
+      onAction();
+      el.classList.remove('show');
+    };
+    el.appendChild(b);
+  }
   void el.offsetWidth;
   el.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), ms);
+  toastTimer = setTimeout(() => { if (epoch === toastEpoch) el.classList.remove('show'); }, ms);
 }
 
 /* ───────────── editing ───────────── */
@@ -1282,7 +1344,7 @@ addEventListener('keydown', (e) => {
 /* ───────────── insights ───────────── */
 const insDlg = $('#insights');
 let insData = null, insRange = 14;
-try { insData = JSON.parse(localStorage.getItem(statsKey(activeUserId()))); } catch {}
+try { insData = JSON.parse(localStorage.getItem(statsKey(tabUserId))); } catch {}
 const pctTxt = (r) => (r === null || r === undefined ? '–' : Math.round(r * 100) + '%');
 function renderInsights() {
   const d = insData, box = $('#insBody');
@@ -1316,8 +1378,8 @@ async function openInsights() {
   insDlg.showModal();
   try {
     if (S.queue.length) await sync();
-    const r = await fetch('/api/stats', { cache: 'no-store' });
-    if (r.ok) { insData = await r.json(); try { localStorage.setItem(statsKey(activeUserId()), JSON.stringify(insData)); } catch {} renderInsights(); }
+    const r = await api('/api/stats', { cache: 'no-store' });
+    if (r.ok) { insData = await r.json(); try { localStorage.setItem(statsKey(tabUserId), JSON.stringify(insData)); } catch {} renderInsights(); }
     else if (!insData) $('#insBody').innerHTML = '<p class="ins-empty">Insights need server storage to be set up.</p>';
   } catch { if (!insData) $('#insBody').innerHTML = '<p class="ins-empty">You’re offline. Insights will load when you’re back.</p>'; }
 }
@@ -1645,13 +1707,11 @@ $$('dialog').forEach((d) => {
 });
 
 /* ───────────── sync ───────────── */
-let flushTimer = 0, syncing = false, again = false, switching = false;
+let flushTimer = 0, syncing = false, again = false;
 const api = (path, opt = {}) => {
-  const headers = { 'Content-Type': 'application/json', ...(opt.headers || {}) };
-  const token = activeToken();
-  // Prefer the per-account session header so each tab can use a different account
-  // without fighting over the shared cookie. Cookie remains a fallback for single-account / API tools.
-  if (token) headers['x-done-session'] = token;
+  const headers = { ...(opt.headers || {}) };
+  if (!headers['Content-Type'] && !headers['content-type'] && opt.body != null) headers['Content-Type'] = 'application/json';
+  Object.assign(headers, authHeaders());
   return fetch(path, { ...opt, headers });
 };
 function scheduleFlush() { clearTimeout(flushTimer); flushTimer = setTimeout(sync, 250); }
@@ -1666,6 +1726,9 @@ function renderSync() {
     offline: `You’re offline. ${S.queue.length} change${S.queue.length === 1 ? '' : 's'} will save when you’re back.`,
   }[S.mode];
   $('#syncBtn').title = txt; $('#syncBtn').setAttribute('aria-label', txt);
+}
+function stillThisAccount(userId, gen) {
+  return tabUserId === userId && accountGen === gen;
 }
 /* ── auth gate + account switcher ── */
 const gate = $('#gate');
@@ -1691,12 +1754,6 @@ function setGateMode(mode) {
   const cancel = $('#gateCancel');
   if (cancel) cancel.hidden = !gateAdding;
 }
-function clearActiveMemory() {
-  S.tasks = {};
-  S.queue = [];
-  S.lists = null;
-  render();
-}
 function showGate({ add = false } = {}) {
   gateAdding = !!add && sessionList().length > 0;
   if (!gateAdding && !sessionList().length) {
@@ -1719,9 +1776,9 @@ function renderAccountSwitcher() {
   const panel = $('#accountPanel');
   if (!btn || !panel) return;
   const list = sessionList();
-  const active = activeUserId();
-  btn.hidden = list.length === 0;
-  if (!list.length) { panel.hidden = true; return; }
+  const active = tabUserId;
+  btn.hidden = !active || list.length === 0;
+  if (!list.length || !active) { panel.hidden = true; return; }
   const label = accountLabel(active);
   btn.setAttribute('aria-label', `Account: ${label}. Switch accounts`);
   btn.title = label;
@@ -1760,26 +1817,53 @@ function closeAccountPanel() {
   if (panel) panel.hidden = true;
   if (btn) btn.setAttribute('aria-expanded', 'false');
 }
+/** Load a different account into memory. Only path that changes tabUserId besides sign-in/out. */
 async function switchAccount(userId) {
-  if (!userId || userId === activeUserId() || !readSessions()[userId] || switching) return;
-  switching = true;
+  if (!userId || userId === tabUserId || !readSessions()[userId] || accountSwitchLock) return;
+  accountSwitchLock = true;
   closeAccountPanel();
   try {
-    // Finish in-flight saves for the current account before swapping memory.
     clearTimeout(flushTimer);
+    // Flush the CURRENT account first (sync is not blocked by the lock).
     if (S.queue.length) {
       try { await sync(); } catch {}
     }
-    persist();
-    setActiveUser(userId);
+    if (tabUserId) persist();
+    invalidatePendingUi();
+    pinTabUser(userId);
     adoptState(loadCache(userId));
     try { insData = JSON.parse(localStorage.getItem(statsKey(userId))); } catch { insData = null; }
     renderView();
     render();
     renderAccountSwitcher();
+    // Load the target account immediately (do not wait for the next poll).
     await sync();
     toast(`Switched to ${accountLabel(userId)}`, { ms: 1400 });
-  } finally { switching = false; }
+  } finally { accountSwitchLock = false; }
+}
+async function handleAuthLoss(lostUser) {
+  // Clear the lost account without leaving its tasks pinned under another user.
+  forgetAccount(lostUser);
+  invalidatePendingUi();
+  if (tabUserId === lostUser) {
+    clearActiveMemory();
+    const next = sessionList()[0];
+    if (next) {
+      pinTabUser(next.userId);
+      adoptState(loadCache(next.userId));
+      renderView();
+      render();
+      renderAccountSwitcher();
+      await sync();
+      toast(`Signed out of ${accountLabel(lostUser)}`, { ms: 1600 });
+    } else {
+      pinTabUser(null);
+      renderAccountSwitcher();
+      showGate();
+    }
+  } else {
+    renderAccountSwitcher();
+  }
 }
 gate.addEventListener('click', (e) => {
   const tab = e.target.closest('.gate-tab');
@@ -1811,18 +1895,18 @@ $('#gateForm').addEventListener('submit', async (e) => {
       if (adding && S.queue.length) {
         try { await sync(); } catch {}
       }
-      if (adding) persist();
+      if (adding && tabUserId) persist();
+      invalidatePendingUi();
       rememberAccount(data.user, data.token);
-      setActiveUser(data.user);
-      if (!adding) adoptState({});
-      else adoptState(loadCache(data.user));
+      pinTabUser(data.user);
+      adoptState(adding ? loadCache(data.user) : {});
       $('#gatePw').value = '';
       $('#gateUser').value = username || '';
       hideGate();
       renderAccountSwitcher();
       renderView();
       render();
-      sync();
+      await sync();
       if (adding) toast(`Added ${accountLabel(data.user)}`, { ms: 1600 });
       return;
     }
@@ -1837,30 +1921,18 @@ $('#gateForm').addEventListener('submit', async (e) => {
   finally { btn.disabled = false; }
 });
 async function signOutCurrent() {
-  const uid = activeUserId();
-  const others = sessionList().filter((a) => a.userId !== uid);
+  const uid = tabUserId;
   closeAccountPanel();
   try { setDlg.close(); } catch {}
   // Clear this browser's cookie only — other devices keep their sessions.
-  try { await fetch('/api/login', { method: 'DELETE' }); } catch {}
-  if (uid) forgetAccount(uid);
-  clearActiveMemory();
-  if (others.length) {
-    setActiveUser(others[others.length - 1].userId);
-    adoptState(loadCache(activeUserId()));
-    renderAccountSwitcher();
-    renderView();
-    render();
-    sync();
-    toast(`Signed out of ${accountLabel(uid)}`, { ms: 1600 });
-    return;
+  try { await api('/api/login', { method: 'DELETE' }); } catch {}
+  if (uid) await handleAuthLoss(uid);
+  else showGate();
+  if (!tabUserId) {
+    $('#gateUser').value = '';
+    $('#gatePw').value = '';
+    setGateMode('signin');
   }
-  try { sessionStorage.removeItem(ACTIVE_SS); localStorage.removeItem(LAST_LS); } catch {}
-  $('#gateUser').value = '';
-  $('#gatePw').value = '';
-  setGateMode('signin');
-  renderAccountSwitcher();
-  showGate();
 }
 $('#setSignOut').addEventListener('click', () => { signOutCurrent(); });
 $('#accountBtn')?.addEventListener('click', (e) => {
@@ -1890,18 +1962,27 @@ document.addEventListener('click', (e) => {
   closeAccountPanel();
 });
 async function sync() {
-  if (switching) return;
   if (syncing) { again = true; return; }
   if (!navigator.onLine) return setMode('offline');
-  if (!activeUserId() || !activeToken()) {
-    if (!sessionList().length) showGate();
+  if (upgradePending && !sessionList().length) {
+    await tryCookieUpgrade();
+    if (!tabUserId) return;
+  }
+  if (!tabUserId || !activeToken()) {
+    if (!sessionList().length && !upgradePending) showGate();
     return;
   }
-  const syncUser = activeUserId();
+  // If this tab's session was removed elsewhere, do not fall back — clear and pick explicitly.
+  if (!readSessions()[tabUserId]) {
+    await handleAuthLoss(tabUserId);
+    return;
+  }
+  const syncUser = tabUserId;
+  const gen = accountGen;
   syncing = true;
   try {
     while (S.queue.length) {
-      if (activeUserId() !== syncUser) return; // account switched mid-flush
+      if (!stillThisAccount(syncUser, gen)) return;
       const q = S.queue[0];
       const r = q.t === 'put' ? await api('/api/tasks', { method: 'POST', body: JSON.stringify(q.task) })
         : q.t === 'list' ? await api('/api/lists?id=' + encodeURIComponent(q.id), { method: 'PATCH', body: JSON.stringify({ name: q.name, color: q.color }) })
@@ -1909,38 +1990,43 @@ async function sync() {
         : q.t === 'dellist' ? await api('/api/lists?id=' + encodeURIComponent(q.id), { method: 'DELETE' })
         : q.t === 'order' ? await api('/api/lists', { method: 'PUT', body: JSON.stringify({ order: q.order }) })
         : await api('/api/tasks?id=' + encodeURIComponent(q.id), { method: 'DELETE' });
+      if (!stillThisAccount(syncUser, gen)) return; // do not mutate the new account's queue
       if (r.status === 401) {
-        forgetAccount(syncUser);
-        if (sessionList().length) { await switchAccount(sessionList()[0].userId); }
-        else showGate();
+        await handleAuthLoss(syncUser);
         return;
       }
       if (r.status === 503) return setMode('local');
-      if (r.status === 409 && q.t === 'put') {
-        // Another device saved a newer revision of this task — adopt it and drop the stale write.
+      if (r.status === 409) {
         const body = await r.json().catch(() => ({}));
-        if (body.task && body.task.id) {
-          S.tasks[body.task.id] = migratePriority({ x: { ...body.task, date: body.task.date || null } }).x;
+        const isRevision = q.t === 'put' && (body.code === 'revision' || body.task);
+        if (isRevision) {
+          // Stale task revision — adopt server copy and drop this queued write only.
+          if (body.task && body.task.id) {
+            S.tasks[body.task.id] = migratePriority({ x: { ...body.task, date: body.task.date || null } }).x;
+          }
+          S.queue.shift(); persist(); render();
+          continue;
         }
-        S.queue.shift(); persist(); render();
-        continue;
+        // Transient blob write conflict — keep the queue entry and retry.
+        setTimeout(sync, 2500);
+        throw new Error('retry');
       }
-      if (r.status === 409 || r.status === 429 || r.status >= 500) { setTimeout(sync, 2500); throw new Error('retry'); }
+      if (r.status === 429 || r.status >= 500) { setTimeout(sync, 2500); throw new Error('retry'); }
       if (!r.ok && r.status !== 404) console.warn('dropping bad write', await r.text());
+      if (!stillThisAccount(syncUser, gen)) return;
       S.queue.shift(); persist();
     }
-    if (activeUserId() !== syncUser) return;
+    if (!stillThisAccount(syncUser, gen)) return;
     const r = await api('/api/tasks');
+    if (!stillThisAccount(syncUser, gen)) return;
     if (r.status === 401) {
-      forgetAccount(syncUser);
-      if (sessionList().length) { await switchAccount(sessionList()[0].userId); }
-      else showGate();
+      await handleAuthLoss(syncUser);
       return;
     }
     if (r.status === 503) return setMode('local');
     if (!r.ok) throw new Error('server');
     const { tasks, lists: serverLists } = await r.json();
-    if (activeUserId() !== syncUser) return;
+    if (!stillThisAccount(syncUser, gen)) return;
     const LIST_OPS = ['list', 'newlist', 'dellist', 'order'];
     if (Array.isArray(serverLists) && serverLists.length && !S.queue.some((q) => LIST_OPS.includes(q.t))) S.lists = serverLists.map(({ id, name, color, order }) => ({ id, name, color, order }));
     const pending = new Set(S.queue.filter((q) => !LIST_OPS.includes(q.t)).map((q) => (q.t === 'put' ? q.task.id : q.id)));
@@ -1952,13 +2038,46 @@ async function sync() {
     }
     for (const id of Object.keys(S.tasks)) if (!seen.has(id) && !pending.has(id)) delete S.tasks[id];
     persist(); setMode('sync'); render(); renderAccountSwitcher();
-  } catch { setMode('offline'); }
-  finally { syncing = false; if (again) { again = false; scheduleFlush(); } }
+  } catch { if (stillThisAccount(syncUser, gen)) setMode('offline'); }
+  finally { syncing = false; if (again && stillThisAccount(syncUser, gen)) { again = false; scheduleFlush(); } else again = false; }
 }
-// Shared accounts (e.g. wedding checklist) pick up other devices' edits about every 10s while visible.
+async function tryCookieUpgrade() {
+  if (sessionList().length) { upgradePending = false; return true; }
+  if (!navigator.onLine) { upgradePending = true; return false; }
+  try {
+    const r = await fetch('/api/login');
+    if (r.status === 401) { upgradePending = false; return false; }
+    if (!r.ok) { upgradePending = true; return false; }
+    const data = await r.json().catch(() => ({}));
+    if (!data.user || !data.token) { upgradePending = true; return false; }
+    let legacyRaw = null;
+    try { legacyRaw = localStorage.getItem(LS_LEGACY); } catch {}
+    rememberAccount(data.user, data.token);
+    pinTabUser(data.user);
+    if (legacyRaw) {
+      try {
+        if (!localStorage.getItem(cacheKey(data.user))) localStorage.setItem(cacheKey(data.user), legacyRaw);
+        localStorage.removeItem(LS_LEGACY);
+      } catch {}
+    }
+    adoptState(loadCache(data.user));
+    upgradePending = false;
+    return true;
+  } catch {
+    upgradePending = true;
+    return false;
+  }
+}
+// Shared accounts pick up other devices' edits about every 10s while visible.
 setInterval(() => { if (!document.hidden) sync(); }, 10000);
 addEventListener('focus', sync);
-addEventListener('online', sync);
+addEventListener('online', async () => {
+  if (upgradePending) {
+    const ok = await tryCookieUpgrade();
+    if (ok) { hideGate(); renderAccountSwitcher(); renderView(); render(); }
+  }
+  sync();
+});
 addEventListener('offline', () => setMode('offline'));
 let renderedDay = nyToday();
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { sync(); if (renderedDay !== nyToday()) { renderedDay = nyToday(); render(); } } });
@@ -2125,37 +2244,36 @@ renderAccountSwitcher();
   const params = new URLSearchParams(location.search);
   if (params.has('key')) { params.delete('key'); history.replaceState(null, '', location.pathname + (params.toString() ? '?' + params : '') + location.hash); }   // legacy setup links: ignored
 
-  // Upgrade path: cookie-only session (pre-multi-account) → store a device token so the
-  // user stays signed in, and move done:v1 cache into done:v1:<userId>.
   if (!sessionList().length) {
-    try {
-      const r = await fetch('/api/login');
-      if (r.ok) {
-        const data = await r.json().catch(() => ({}));
-        if (data.user && data.token) {
-          let legacyRaw = null;
-          try { legacyRaw = localStorage.getItem(LS_LEGACY); } catch {}
-          rememberAccount(data.user, data.token);
-          setActiveUser(data.user);
-          if (legacyRaw) {
-            try {
-              if (!localStorage.getItem(cacheKey(data.user))) localStorage.setItem(cacheKey(data.user), legacyRaw);
-              localStorage.removeItem(LS_LEGACY);
-            } catch {}
-          }
-          adoptState(loadCache(data.user));
-          renderView();
-          render();
-        }
-      }
-    } catch {}
-  }
-
-  if (!sessionList().length) showGate();
-  else {
-    hideGate();
-    renderAccountSwitcher();
-    sync();
+    const upgraded = await tryCookieUpgrade();
+    if (upgraded) {
+      renderView();
+      render();
+      hideGate();
+      renderAccountSwitcher();
+      sync();
+    } else if (upgradePending) {
+      // Offline with a prior cookie session — don't strand on the lock screen.
+      let hadHint = false;
+      try { hadHint = !!localStorage.getItem('done.auth'); } catch {}
+      if (hadHint) hideGate();
+      else showGate();
+    } else {
+      showGate();
+    }
+  } else {
+    if (!tabUserId) pinTabUser(resolveBootUser());
+    if (tabUserId && !readSessions()[tabUserId]) {
+      // Pinned account gone from device registry — clear, don't leak into another.
+      clearActiveMemory();
+      pinTabUser(resolveBootUser());
+      if (tabUserId) adoptState(loadCache(tabUserId));
+    }
+    if (tabUserId) {
+      hideGate();
+      renderAccountSwitcher();
+      sync();
+    } else showGate();
   }
 
   const p2 = new URLSearchParams(location.search);
@@ -2167,4 +2285,4 @@ renderAccountSwitcher();
 })();
 setInterval(() => { if (renderedDay !== nyToday()) { renderedDay = nyToday(); render(); } }, 60000);
 if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
-window.__done = { S, render, openCapture, quickAdd, sessionList, activeUserId, switchAccount };
+window.__done = { S, render, openCapture, quickAdd, sessionList, activeUserId, switchAccount, pinTabUser };
