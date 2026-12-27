@@ -354,38 +354,61 @@ async function main() {
     assert(!r.json.tasks.some((t) => t.id === sharedTaskId), 'x-passcode+session must not return sharedlist store');
     ok('x-passcode reads/writes only the original account');
 
-    // Concurrent edit: prev_updated_at OCC + revision 409 (not silent drop); matching prev applies
+    // Concurrent edit: prev_updated_at OCC; field merge; idempotent retry
     r = await req('POST', '/api/tasks', {
       headers: { 'x-done-session': sharedToken },
-      body: { title: 'Conflict seed', list: 'work' },
+      body: { title: 'Conflict seed', list: 'work', priority: 'normal', done: false },
     });
     const conflictId = r.json.task.id;
     const t0 = r.json.task;
     r = await req('POST', '/api/tasks', {
       headers: { 'x-done-session': sharedToken },
-      body: { ...t0, title: 'Device A edit', prev_updated_at: t0.updated_at },
+      body: { ...t0, title: 'Device A edit', prev_updated_at: t0.updated_at, base: { ...t0 } },
     });
     assert(r.status === 200 && r.json.task.title === 'Device A edit', 'device A upsert failed');
     const newer = r.json.task;
-    // Stale prev (based on t0) while server is newer → revision 409 with task
+    // Stale prev without base → revision 409 with task
     r = await req('POST', '/api/tasks', {
       headers: { 'x-done-session': sharedTokenB },
       body: { ...t0, title: 'Device B stale', prev_updated_at: t0.updated_at },
     });
     assert(r.status === 409 && r.json.code === 'revision' && r.json.task && r.json.task.title === 'Device A edit', 'stale write should 409 revision: ' + r.raw);
+    // Different fields: A changed title, B checks off — merge keeps both
+    r = await req('POST', '/api/tasks', {
+      headers: { 'x-done-session': sharedTokenB },
+      body: {
+        ...t0,
+        title: 'Conflict seed', // unchanged from B's base
+        done: true,
+        done_at: '2026-12-27T12:00:00.000Z',
+        prev_updated_at: t0.updated_at,
+        base: { ...t0 },
+      },
+    });
+    assert(r.status === 200, 'field merge should apply: ' + r.raw);
+    assert(r.json.task.done === true && r.json.task.title === 'Device A edit', 'merge should keep A title + B done: ' + r.raw);
+    const merged = r.json.task;
     // Matching prev applies even if client clock is skewed backward
     r = await req('POST', '/api/tasks', {
       headers: { 'x-done-session': sharedTokenB },
       body: {
-        ...newer,
+        ...merged,
         title: 'Device B wins',
-        prev_updated_at: newer.updated_at,
+        prev_updated_at: merged.updated_at,
         updated_at: '2000-01-01T00:00:00.000Z',
+        base: { ...merged },
       },
     });
     assert(r.status === 200 && r.json.task.title === 'Device B wins', 'matching prev should apply despite skewed client clock');
     assert(r.json.task.updated_at > '2000-01-01', 'server must stamp updated_at');
-    ok('concurrent writes: revision 409 vs prev_updated_at OCC');
+    const won = r.json.task;
+    // Idempotent retry of a lost successful response (stale prev, same content) → 200 not 409
+    r = await req('POST', '/api/tasks', {
+      headers: { 'x-done-session': sharedTokenB },
+      body: { ...won, prev_updated_at: merged.updated_at, base: { ...merged } },
+    });
+    assert(r.status === 200 && r.json.task.title === 'Device B wins', 'idempotent retry must not 409: ' + r.raw);
+    ok('concurrent writes: field merge + idempotent retry');
 
     // /api/stats accepts x-done-session (not cookie-only)
     r = await req('GET', '/api/stats', { headers: { 'x-done-session': sharedToken } });
@@ -397,20 +420,21 @@ async function main() {
     assert(!('sessions' in (r.json || {})), 'API must not return device session list');
     ok('device session list is not stored on shared account');
 
-    // Client guards against cross-account leak / mid-await queue shift
-    const appJs = await req('GET', '/app.js?v=20');
+    // Client guards: serverRev coalescing, field merge, session-removed before token check
+    const appJs = await req('GET', '/app.js?v=21');
     assert(/prio-btn/.test(appJs.raw), 'prio-btn missing from app.js');
     assert(/ICON_FLAG|flag-cloth/.test(appJs.raw), 'Outlook flag icon missing from app.js');
     assert(/nextPriorityPosition/.test(appJs.raw) && /togglePin/.test(appJs.raw), 'priority position helper missing');
     assert(/setTaskRepeat|repeatLabel/.test(appJs.raw), 'repeat client helpers missing');
     assert(/menuRepeat|data-repeat/.test(appJs.raw), 'repeat menu wiring missing');
     assert(/if \(high\) patch\.position = nextPriorityPosition/.test(appJs.raw), 'togglePin must set position when flagging on');
-    assert(/signOutCurrent|rememberAccount|switchAccount|SESSIONS_KEY|pinTabUser|stillThisAccount|handleAuthLoss|toastEpoch|prev_updated_at/.test(appJs.raw), 'multi-account safety helpers missing');
+    assert(/signOutCurrent|rememberAccount|switchAccount|SESSIONS_KEY|pinTabUser|stillThisAccount|handleAuthLoss|toastEpoch|prev_updated_at|serverRev|mergeLocalOntoServer|noteServerRev/.test(appJs.raw), 'multi-account safety helpers missing');
     assert(/accountSwitchLock/.test(appJs.raw) && !/if \(switching\) return/.test(appJs.raw), 'switch must not block sync with switching flag');
     assert(/x-done-session/.test(appJs.raw), 'client must send x-done-session');
     assert(/__doneAuthHeaders/.test(appJs.raw), 'auth headers export for stats/voice missing');
     assert(/tryCookieUpgrade|upgradePending/.test(appJs.raw), 'offline cookie upgrade retry missing');
     assert(/create:\s*true/.test(appJs.raw), 'create account client path missing');
+    assert(/if \(again\) \{ again = false; scheduleFlush\(\); \}/.test(appJs.raw), 'sync finally must reschedule even after account change');
     assert(!/wedding/i.test(appJs.raw), 'app.js must not reference wedding');
     const voiceJs = await req('GET', '/voice.js');
     assert(/__doneAuthHeaders|sessionHeaders/.test(voiceJs.raw), 'voice.js must send session token');
@@ -420,7 +444,7 @@ async function main() {
     const html = await req('GET', '/');
     assert(/menuRepeat/.test(html.raw) && /menuDows/.test(html.raw) && /data-repeat="weekly"/.test(html.raw), 'repeat menu markup missing');
     assert(/accountBtn/.test(html.raw) && /accountPanel/.test(html.raw) && /gateCancel/.test(html.raw), 'account switcher markup missing');
-    const css = await req('GET', '/styles.css?v=20');
+    const css = await req('GET', '/styles.css?v=21');
     assert(/\.prio-btn/.test(css.raw) && /flag-cloth/.test(css.raw), 'prio-btn flag styles missing');
     assert(/menu-repeat|repeat-tag/.test(css.raw), 'repeat styles missing');
     assert(/account-btn|account-panel/.test(css.raw), 'account switcher styles missing');

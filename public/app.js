@@ -120,9 +120,21 @@ function loadCache(userId) {
   try { return JSON.parse(localStorage.getItem(cacheKey(userId)) || 'null') || {}; } catch { return {}; }
 }
 function emptyState(saved = {}) {
+  // serverRev: last server-confirmed updated_at per task id — used as prev_updated_at so
+  // coalesced local edits never conflict with themselves.
+  const serverRev = saved.serverRev && typeof saved.serverRev === 'object' ? { ...saved.serverRev } : {};
+  const tasks = migratePriority(saved.tasks || {});
+  const pendingPutIds = new Set(
+    (saved.queue || []).filter((q) => q && q.t === 'put' && q.task && q.task.id).map((q) => q.task.id),
+  );
+  // Seed only from tasks that aren't waiting to flush — pending ones may still hold a client stamp.
+  for (const [id, t] of Object.entries(tasks)) {
+    if (t && t.updated_at && !serverRev[id] && !pendingPutIds.has(id)) serverRev[id] = t.updated_at;
+  }
   return {
-    tasks: migratePriority(saved.tasks || {}),
+    tasks,
     queue: saved.queue || [],
+    serverRev,
     muted: !!saved.muted,
     haptics: saved.haptics !== false,
     voiceFirst: !!saved.voiceFirst,
@@ -150,7 +162,7 @@ function persist() {
   const uid = tabUserId;
   if (!uid) return;
   localStorage.setItem(cacheKey(uid), JSON.stringify({
-    tasks: S.tasks, queue: S.queue, muted: S.muted, haptics: S.haptics,
+    tasks: S.tasks, queue: S.queue, serverRev: S.serverRev, muted: S.muted, haptics: S.haptics,
     voiceFirst: S.voiceFirst, view: S.view, days: S.days, lists: S.lists,
   }));
 }
@@ -158,6 +170,7 @@ function adoptState(saved) {
   const next = emptyState(saved);
   S.tasks = next.tasks;
   S.queue = next.queue;
+  S.serverRev = next.serverRev;
   S.muted = next.muted;
   S.haptics = next.haptics;
   S.voiceFirst = next.voiceFirst;
@@ -169,6 +182,7 @@ function adoptState(saved) {
 function clearActiveMemory() {
   S.tasks = {};
   S.queue = [];
+  S.serverRev = {};
   S.lists = null;
 }
 function invalidatePendingUi() {
@@ -240,16 +254,82 @@ const whenLabel = (k) => (k === null ? 'Someday' : k === todayKey() ? 'Today' : 
 /* ───────────── data ops ───────────── */
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); }));
 const nowIso = () => new Date().toISOString();
-
+const TASK_MERGE_FIELDS = [
+  'title', 'list', 'date', 'done', 'done_at', 'priority', 'pinned',
+  'planned_date', 'original_date', 'rollovers', 'position', 'repeat',
+  'recurrence_id', 'archived_at', 'source',
+];
+function cloneTaskFields(t) {
+  if (!t) return null;
+  const out = {};
+  for (const k of TASK_MERGE_FIELDS) {
+    if (t[k] !== undefined) out[k] = t[k] === null || typeof t[k] !== 'object' ? t[k] : JSON.parse(JSON.stringify(t[k]));
+  }
+  return out;
+}
+function fieldEqual(a, b) {
+  if (a === b) return true;
+  if (a == null && b == null) return true;
+  if (typeof a === 'object' || typeof b === 'object') {
+    try { return JSON.stringify(a ?? null) === JSON.stringify(b ?? null); } catch { return false; }
+  }
+  return false;
+}
+/** Fields this device changed relative to the snapshot taken when the edit chain started. */
+function changedFields(base, local) {
+  if (!base) return TASK_MERGE_FIELDS.filter((k) => local[k] !== undefined);
+  return TASK_MERGE_FIELDS.filter((k) => local[k] !== undefined && !fieldEqual(base[k], local[k]));
+}
+/** Apply this device's changed fields onto the server's current copy (same field = LWW local). */
+function mergeLocalOntoServer(server, local, base) {
+  const out = { ...server, date: server.date || null };
+  for (const k of changedFields(base, local)) out[k] = local[k];
+  out.pinned = out.priority === 'high';
+  return migratePriority({ x: out }).x;
+}
+function adoptServerTask(task, { touchMemory = true } = {}) {
+  if (!task || !task.id) return;
+  const id = task.id;
+  S.serverRev[id] = task.updated_at;
+  if (touchMemory) {
+    S.tasks[id] = migratePriority({ x: { ...task, date: task.date || null } }).x;
+  }
+}
 function put(task) {
-  const prev = S.tasks[task.id];
-  const prevUpdated = prev && prev.updated_at ? prev.updated_at : null;
+  const id = task.id;
+  // Prefer an already-queued put for this id (coalesce), but never replace the in-flight head
+  // while sync awaits — that would make shift() drop a different write.
+  const inflight = syncing && S.queue[0] && S.queue[0].t === 'put' && S.queue[0].task && S.queue[0].task.id === id
+    ? S.queue[0]
+    : null;
+  const queued = S.queue.find((q, i) => q.t === 'put' && q.task && q.task.id === id && q !== inflight)
+    || (!inflight ? S.queue.find((q) => q.t === 'put' && q.task && q.task.id === id) : null);
+  const cur = S.tasks[id];
+  // Snapshot for field-merge stays fixed across coalesced edits in this chain.
+  const base = (queued && queued.base != null)
+    ? queued.base
+    : (inflight && inflight.base != null)
+      ? inflight.base
+      : cloneTaskFields(cur);
+  // OCC base = last server-confirmed revision, kept across coalesced puts — never a local client stamp.
+  let prevRev = null;
+  if (queued && queued.task && queued.task.prev_updated_at) prevRev = queued.task.prev_updated_at;
+  else if (inflight && inflight.task && inflight.task.prev_updated_at) prevRev = inflight.task.prev_updated_at;
+  else if (S.serverRev[id]) prevRev = S.serverRev[id];
+
   task.updated_at = nowIso();
-  if (prevUpdated) task.prev_updated_at = prevUpdated;
+  if (prevRev) task.prev_updated_at = prevRev;
   else delete task.prev_updated_at;
-  S.tasks[task.id] = task;
-  S.queue = S.queue.filter((q) => !(q.t === 'put' && q.task.id === task.id));
-  S.queue.push({ t: 'put', task: { ...task } });
+  if (base) task.base = base;
+
+  // Keep wire-only fields off the in-memory task used for rendering.
+  const stored = { ...task };
+  delete stored.prev_updated_at;
+  delete stored.base;
+  S.tasks[id] = stored;
+  // Drop any non-inflight put for this id, then enqueue the coalesced write.
+  S.queue = S.queue.filter((q) => !(q.t === 'put' && q.task && q.task.id === id && q !== inflight));
+  S.queue.push({ t: 'put', task: { ...task }, base });
   persist(); render(); scheduleFlush();
 }
 function addTask(title, date, list = 'personal', high = false) {
@@ -1961,6 +2041,20 @@ document.addEventListener('click', (e) => {
   if (e.target.closest('#accountBtn, #accountPanel')) return;
   closeAccountPanel();
 });
+function dequeueOp(q) {
+  const idx = S.queue.indexOf(q);
+  if (idx >= 0) S.queue.splice(idx, 1);
+}
+function noteServerRev(task) {
+  if (!task || !task.id || !task.updated_at) return;
+  S.serverRev[task.id] = task.updated_at;
+  // Any later coalesced put for this id must OCC against the confirmed revision.
+  for (const q of S.queue) {
+    if (q.t === 'put' && q.task && q.task.id === task.id) {
+      q.task.prev_updated_at = task.updated_at;
+    }
+  }
+}
 async function sync() {
   if (syncing) { again = true; return; }
   if (!navigator.onLine) return setMode('offline');
@@ -1968,12 +2062,16 @@ async function sync() {
     await tryCookieUpgrade();
     if (!tabUserId) return;
   }
-  if (!tabUserId || !activeToken()) {
+  if (!tabUserId) {
     if (!sessionList().length && !upgradePending) showGate();
     return;
   }
-  // If this tab's session was removed elsewhere, do not fall back — clear and pick explicitly.
+  // Session removed in another tab: handle before activeToken() short-circuit.
   if (!readSessions()[tabUserId]) {
+    await handleAuthLoss(tabUserId);
+    return;
+  }
+  if (!activeToken()) {
     await handleAuthLoss(tabUserId);
     return;
   }
@@ -1998,13 +2096,23 @@ async function sync() {
       if (r.status === 503) return setMode('local');
       if (r.status === 409) {
         const body = await r.json().catch(() => ({}));
+        if (!stillThisAccount(syncUser, gen)) return;
         const isRevision = q.t === 'put' && (body.code === 'revision' || body.task);
-        if (isRevision) {
-          // Stale task revision — adopt server copy and drop this queued write only.
-          if (body.task && body.task.id) {
-            S.tasks[body.task.id] = migratePriority({ x: { ...body.task, date: body.task.date || null } }).x;
-          }
-          S.queue.shift(); persist(); render();
+        if (isRevision && body.task && body.task.id) {
+          // Another device changed this task — merge our changed fields onto their copy and retry.
+          const server = migratePriority({ x: { ...body.task, date: body.task.date || null } }).x;
+          noteServerRev(server);
+          const base = q.base || q.task.base || null;
+          const merged = mergeLocalOntoServer(server, q.task, base);
+          merged.prev_updated_at = server.updated_at;
+          merged.base = cloneTaskFields(server);
+          const stillOurs = S.tasks[merged.id] && S.tasks[merged.id].updated_at === q.task.updated_at;
+          if (stillOurs) S.tasks[merged.id] = { ...merged };
+          // Replace this queue entry (identity-safe) and retry immediately.
+          const idx = S.queue.indexOf(q);
+          if (idx >= 0) S.queue[idx] = { t: 'put', task: { ...merged }, base: merged.base };
+          else S.queue.unshift({ t: 'put', task: { ...merged }, base: merged.base });
+          persist(); render();
           continue;
         }
         // Transient blob write conflict — keep the queue entry and retry.
@@ -2014,7 +2122,20 @@ async function sync() {
       if (r.status === 429 || r.status >= 500) { setTimeout(sync, 2500); throw new Error('retry'); }
       if (!r.ok && r.status !== 404) console.warn('dropping bad write', await r.text());
       if (!stillThisAccount(syncUser, gen)) return;
-      S.queue.shift(); persist();
+      if (q.t === 'put' && r.ok) {
+        const body = await r.json().catch(() => ({}));
+        if (!stillThisAccount(syncUser, gen)) return;
+        if (body.task && body.task.id) {
+          noteServerRev(body.task);
+          // Adopt server revision into memory unless a newer local edit is pending for this id.
+          const newer = S.queue.some((x) => x !== q && x.t === 'put' && x.task && x.task.id === body.task.id);
+          if (!newer) adoptServerTask(body.task);
+        }
+      } else if (q.t === 'del' && r.ok) {
+        delete S.serverRev[q.id];
+      }
+      dequeueOp(q);
+      persist();
     }
     if (!stillThisAccount(syncUser, gen)) return;
     const r = await api('/api/tasks');
@@ -2034,12 +2155,21 @@ async function sync() {
     for (const t of tasks) {
       seen.add(t.id);
       if (pending.has(t.id)) continue;
-      S.tasks[t.id] = migratePriority({ x: { ...t, date: t.date || null } }).x;
+      adoptServerTask(t);
     }
-    for (const id of Object.keys(S.tasks)) if (!seen.has(id) && !pending.has(id)) delete S.tasks[id];
+    for (const id of Object.keys(S.tasks)) {
+      if (!seen.has(id) && !pending.has(id)) {
+        delete S.tasks[id];
+        delete S.serverRev[id];
+      }
+    }
     persist(); setMode('sync'); render(); renderAccountSwitcher();
   } catch { if (stillThisAccount(syncUser, gen)) setMode('offline'); }
-  finally { syncing = false; if (again && stillThisAccount(syncUser, gen)) { again = false; scheduleFlush(); } else again = false; }
+  finally {
+    syncing = false;
+    // If account switched mid-sync but another flush was requested, sync the newly shown account.
+    if (again) { again = false; scheduleFlush(); }
+  }
 }
 async function tryCookieUpgrade() {
   if (sessionList().length) { upgradePending = false; return true; }

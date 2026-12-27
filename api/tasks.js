@@ -9,6 +9,37 @@ const {
 
 const validIso = (v) => { const d = new Date(v); return v && !isNaN(d) ? d.toISOString() : null; };
 
+const MERGE_FIELDS = [
+  'title', 'list', 'date', 'done', 'done_at', 'priority', 'pinned',
+  'planned_date', 'original_date', 'rollovers', 'position', 'repeat',
+  'recurrence_id', 'archived_at', 'source',
+];
+function fieldEqual(a, b) {
+  if (a === b) return true;
+  if (a == null && b == null) return true;
+  if (typeof a === 'object' || typeof b === 'object') {
+    try { return JSON.stringify(a ?? null) === JSON.stringify(b ?? null); } catch { return false; }
+  }
+  return false;
+}
+function taskContentEqual(a, b) {
+  if (!a || !b) return false;
+  return MERGE_FIELDS.every((k) => fieldEqual(a[k] ?? null, b[k] ?? null));
+}
+function changedFromBase(base, local) {
+  if (!base || typeof base !== 'object') return MERGE_FIELDS.slice();
+  return MERGE_FIELDS.filter((k) => local[k] !== undefined && !fieldEqual(base[k] ?? null, local[k] ?? null));
+}
+/** Merge fields this device changed onto the server's current task; same field = LWW incoming. */
+function mergeChanged(server, incoming, base) {
+  const out = { ...server };
+  for (const k of changedFromBase(base, incoming)) {
+    if (incoming[k] !== undefined) out[k] = incoming[k];
+  }
+  out.pinned = out.priority === 'high';
+  return out;
+}
+
 function fields(b, { partial, today }) {
   const out = {};
   if (!partial || b.title !== undefined) {
@@ -87,33 +118,52 @@ module.exports = async (req, res) => {
         }
         const old = data.tasks[tid];
         if (data.deleted[tid] && data.deleted[tid] >= stamp) return { skip: true, value: null };
-        // Optimistic concurrency: prefer prev_updated_at (version the client loaded) so clock
-        // skew cannot discard a device's own fresher edit. Fall back to updated_at compare for older clients.
-        const prev = validIso(b.prev_updated_at) || validIso(b.base_updated_at);
-        if (old && prev && old.updated_at !== prev) {
-          const err = new Error('revision'); err.status = 409; err.code = 'revision'; err.task = old; throw err;
-        }
-        if (old && !prev && old.updated_at > stamp) {
-          const err = new Error('revision'); err.status = 409; err.code = 'revision'; err.task = old; throw err;
-        }
-        created = !old;
-        delete data.deleted[tid];
-        const wasDone = !!(old && old.done);
-        // Server clock for updated_at — avoids cross-device clock skew fighting.
-        const writeStamp = now;
-        const t = {
-          id: tid, title: f.title, list: f.list || (old && old.list) || 'personal', date: f.date, done: f.done ?? false, done_at: f.done_at ?? null,
+        // Build the client's desired task (full replace semantics from the body).
+        const draft = {
+          id: tid,
+          title: f.title,
+          list: f.list || (old && old.list) || 'personal',
+          date: f.date,
+          done: f.done ?? false,
+          done_at: f.done_at ?? null,
           priority: f.priority || (old && old.priority) || 'normal',
           pinned: (f.priority || (old && old.priority)) === 'high',
           planned_date: f.planned_date !== undefined ? f.planned_date : old ? (f.date !== old.date ? f.date : old.planned_date ?? f.date) : f.date,
           original_date: f.original_date !== undefined ? f.original_date : old && f.date === old.date ? old.original_date ?? null : null,
-          rollovers: f.rollovers ?? (old ? old.rollovers || 0 : 0), position: f.position ?? Date.now(), created_at: (upsert && validIso(b.created_at)) || (old && old.created_at) || now,
-          updated_at: writeStamp, source: f.source || (old && old.source) || (upsert ? 'app' : 'api'),
+          rollovers: f.rollovers ?? (old ? old.rollovers || 0 : 0),
+          position: f.position ?? (old ? old.position : Date.now()),
+          created_at: (upsert && validIso(b.created_at)) || (old && old.created_at) || now,
+          source: f.source || (old && old.source) || (upsert ? 'app' : 'api'),
           repeat: f.repeat !== undefined ? f.repeat : (old && old.repeat) || null,
           recurrence_id: f.recurrence_id !== undefined ? f.recurrence_id : (old && old.recurrence_id) || null,
         };
         const archivedAt = validIso(b.archived_at) || (old && validIso(old.archived_at));
-        if (archivedAt) t.archived_at = archivedAt;
+        if (archivedAt) draft.archived_at = archivedAt;
+
+        // Optimistic concurrency via prev_updated_at (server-confirmed revision the client started from).
+        const prev = validIso(b.prev_updated_at) || validIso(b.base_updated_at);
+        const baseSnap = b.base && typeof b.base === 'object' ? b.base : null;
+        if (old && prev && old.updated_at !== prev) {
+          // Lost response / idempotent retry: payload already matches server → succeed.
+          if (taskContentEqual(old, draft)) return { skip: true, value: old };
+          // Different fields from two devices: merge this client's changes onto server copy.
+          if (baseSnap) {
+            Object.assign(draft, mergeChanged(old, draft, baseSnap));
+            draft.id = tid;
+            draft.created_at = old.created_at || draft.created_at;
+          } else {
+            const err = new Error('revision'); err.status = 409; err.code = 'revision'; err.task = old; throw err;
+          }
+        } else if (old && !prev && old.updated_at > stamp) {
+          if (taskContentEqual(old, draft)) return { skip: true, value: old };
+          const err = new Error('revision'); err.status = 409; err.code = 'revision'; err.task = old; throw err;
+        }
+
+        created = !old;
+        delete data.deleted[tid];
+        const wasDone = !!(old && old.done);
+        // Server clock for updated_at — avoids cross-device clock skew fighting.
+        const t = { ...draft, updated_at: now, pinned: draft.priority === 'high' };
         if (f.repeat !== undefined) applyRepeatToTask(data, t, f.repeat, today);
         else if (t.recurrence_id) applyRepeatToTask(data, t, undefined, today);
         if (old && wasDone !== !!t.done && t.recurrence_id) onDoneChange(data, t, !!t.done, today);
