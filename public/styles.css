@@ -19,7 +19,23 @@ button:focus-visible,input:focus-visible,.title:focus-visible,.check:focus-visib
 
 /* header */
 .top{display:flex;align-items:center;gap:14px;padding:calc(env(safe-area-inset-top) + 12px) max(16px,env(safe-area-inset-left)) 8px max(16px,env(safe-area-inset-left))}
-.brand{display:flex;align-items:center;gap:10px;margin-right:auto}
+.brand{display:flex;align-items:center;gap:10px;margin-right:auto;min-width:0}
+.account-wrap{position:relative;margin-left:2px}
+.account-btn{display:inline-flex;align-items:center;gap:4px;max-width:9.5em;padding:6px 10px;border:0;border-radius:999px;background:var(--hover);color:var(--ink);font:inherit;font-size:13px;font-weight:700;cursor:pointer;touch-action:manipulation}
+.account-btn[hidden]{display:none!important}
+.account-btn:hover,.account-btn[aria-expanded=true]{background:var(--line)}
+.account-btn-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.account-caret{width:12px;height:12px;flex:none;opacity:.7}
+.account-panel{position:absolute;top:calc(100% + 6px);left:0;z-index:40;min-width:200px;max-width:min(280px,calc(100vw - 24px));padding:6px;border-radius:14px;background:var(--surface);box-shadow:var(--shadow),0 0 0 1px var(--line);display:flex;flex-direction:column;gap:2px}
+.account-panel[hidden]{display:none!important}
+.account-item{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;padding:10px 12px;border:0;border-radius:10px;background:transparent;color:var(--ink);font:inherit;font-size:14px;font-weight:600;text-align:left;cursor:pointer;touch-action:manipulation}
+.account-item:hover,.account-item:focus-visible{background:var(--hover);outline:none}
+.account-item.is-active{background:var(--hover)}
+.account-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.account-check{color:var(--blue);font-weight:800}
+.account-add,.account-out{color:var(--muted);font-weight:700;margin-top:2px;border-top:1px solid var(--line);border-radius:0 0 10px 10px}
+.account-out{color:var(--red)}
+.gate-cancel{width:100%;padding:12px;font-size:15px;font-weight:700;color:var(--muted)}
 .logo{width:28px;height:28px;flex:none;filter:drop-shadow(0 2px 4px rgba(47,107,255,.25))}
 h1{font-size:22px;font-weight:800;letter-spacing:-.03em;margin:0}
 .stats{display:flex;align-items:center;gap:10px}
@@ -534,7 +550,10 @@ img,svg{-webkit-user-drag:none}
 /* phones: one edge-to-edge list at a time, like a native screen */
 @media (max-width:760px){
   .top{gap:8px;padding:calc(env(safe-area-inset-top) + 6px) max(10px,env(safe-area-inset-right)) 4px max(14px,env(safe-area-inset-left))}
-  .top h1{font-size:21px}
+  .top h1{display:none}   /* logo + account chip; frees room for streak/actions */
+  .brand{gap:8px;flex:1 1 auto;min-width:0;margin-right:8px}
+  .account-btn{max-width:6.5em;padding:5px 8px;font-size:12px}
+  .stats{flex:0 0 auto;gap:6px;margin-right:2px}
   .logo{width:27px;height:27px}
   .actions{gap:0}
   .strip{gap:4px;padding:2px max(12px,env(safe-area-inset-left)) 10px;scroll-padding-inline:12px}

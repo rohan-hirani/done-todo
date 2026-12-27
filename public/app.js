@@ -6,9 +6,78 @@ import { record, canRecord, transcribe } from './voice.js';
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
-const LS = 'done:v1';
+const LS_LEGACY = 'done:v1';
+const SESSIONS_KEY = 'done:sessions';   // device-local only — never written to any account blob
+const ACTIVE_SS = 'done.active';         // tab-local active account (sessionStorage)
+const LAST_LS = 'done.lastActive';       // last used account on this device
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const isMobile = () => matchMedia('(max-width:760px)').matches;
+
+/* ───────────── multi-account sessions (device-local) ───────────── */
+// Each signed-in account keeps its own cache key and session token on this browser.
+// The switcher list is never stored on the server, so a shared account like "wedding"
+// cannot see which other accounts were used on the same phone.
+function accountLabel(userId) {
+  if (!userId || userId === 'legacy') return 'Main';
+  return String(userId);
+}
+function cacheKey(userId) { return userId ? `done:v1:${userId}` : LS_LEGACY; }
+function statsKey(userId) { return userId ? `done:stats:${userId}` : 'done:stats'; }
+function readSessions() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SESSIONS_KEY) || '{}');
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  } catch { return {}; }
+}
+function writeSessions(map) {
+  localStorage.setItem(SESSIONS_KEY, JSON.stringify(map));
+  const ids = Object.keys(map);
+  try {
+    if (ids.length) localStorage.setItem('done.auth', ids[0]);
+    else localStorage.removeItem('done.auth');
+  } catch {}
+}
+function sessionList() {
+  return Object.entries(readSessions())
+    .map(([userId, v]) => ({ userId, token: v && v.token, label: (v && v.label) || accountLabel(userId), addedAt: (v && v.addedAt) || 0 }))
+    .filter((a) => a.token)
+    .sort((a, b) => (a.addedAt || 0) - (b.addedAt || 0));
+}
+function rememberAccount(userId, token, { label } = {}) {
+  if (!userId || !token) return;
+  const map = readSessions();
+  const prev = map[userId] || {};
+  map[userId] = { token, label: label || prev.label || accountLabel(userId), addedAt: prev.addedAt || Date.now() };
+  writeSessions(map);
+}
+function forgetAccount(userId) {
+  const map = readSessions();
+  delete map[userId];
+  writeSessions(map);
+  try { localStorage.removeItem(cacheKey(userId)); localStorage.removeItem(statsKey(userId)); } catch {}
+}
+function activeUserId() {
+  try {
+    const tab = sessionStorage.getItem(ACTIVE_SS);
+    if (tab && readSessions()[tab]) return tab;
+  } catch {}
+  try {
+    const last = localStorage.getItem(LAST_LS);
+    if (last && readSessions()[last]) return last;
+  } catch {}
+  const list = sessionList();
+  return list.length ? list[list.length - 1].userId : null;
+}
+function setActiveUser(userId) {
+  if (!userId) return;
+  try { sessionStorage.setItem(ACTIVE_SS, userId); } catch {}
+  try { localStorage.setItem(LAST_LS, userId); } catch {}
+}
+function activeToken() {
+  const id = activeUserId();
+  const rec = id && readSessions()[id];
+  return rec && rec.token ? rec.token : '';
+}
 
 /* ───────────── state ───────────── */
 // High priority replaced the old "Top 3" star: pinned tasks become priority "high"; `pinned` is kept as a mirror.
@@ -23,20 +92,54 @@ function bang(text) {
   const m = s.match(/^\s*!+\s*([\s\S]*?)\s*$/) || s.match(/^\s*([\s\S]*?)\s*!+\s*$/);
   return m && m[1].trim() ? { title: m[1].trim(), high: true } : { title: s, high: false };
 }
-const saved = (() => { try { return JSON.parse(localStorage.getItem(LS)) || {}; } catch { return {}; } })();
-const S = {
-  tasks: migratePriority(saved.tasks || {}),
-  queue: saved.queue || [],
-  muted: !!saved.muted,
-  haptics: saved.haptics !== false,
-  voiceFirst: !!saved.voiceFirst,
-  view: saved.view || 'focus',
-  days: saved.days || 7,
-  lists: saved.lists || null,
-  mode: 'local',
-};
+function loadCache(userId) {
+  try { return JSON.parse(localStorage.getItem(cacheKey(userId)) || 'null') || {}; } catch { return {}; }
+}
+function emptyState(saved = {}) {
+  return {
+    tasks: migratePriority(saved.tasks || {}),
+    queue: saved.queue || [],
+    muted: !!saved.muted,
+    haptics: saved.haptics !== false,
+    voiceFirst: !!saved.voiceFirst,
+    view: saved.view || 'focus',
+    days: saved.days || 7,
+    lists: saved.lists || null,
+    mode: 'local',
+  };
+}
+// Migrate pre-multi-account cache into the active user's namespace once.
+(function migrateLegacyCache() {
+  let legacy = null;
+  try { legacy = localStorage.getItem(LS_LEGACY); } catch { return; }
+  if (!legacy) return;
+  const uid = activeUserId();
+  if (!uid) return;
+  try {
+    if (!localStorage.getItem(cacheKey(uid))) localStorage.setItem(cacheKey(uid), legacy);
+    localStorage.removeItem(LS_LEGACY);
+  } catch {}
+})();
+const S = emptyState(loadCache(activeUserId()));
 function persist() {
-  localStorage.setItem(LS, JSON.stringify({ tasks: S.tasks, queue: S.queue, muted: S.muted, haptics: S.haptics, voiceFirst: S.voiceFirst, view: S.view, days: S.days, lists: S.lists }));
+  const uid = activeUserId();
+  if (!uid) return;
+  localStorage.setItem(cacheKey(uid), JSON.stringify({
+    tasks: S.tasks, queue: S.queue, muted: S.muted, haptics: S.haptics,
+    voiceFirst: S.voiceFirst, view: S.view, days: S.days, lists: S.lists,
+  }));
+}
+function adoptState(saved) {
+  const next = emptyState(saved);
+  S.tasks = next.tasks;
+  S.queue = next.queue;
+  S.muted = next.muted;
+  S.haptics = next.haptics;
+  S.voiceFirst = next.voiceFirst;
+  S.view = next.view;
+  S.days = next.days;
+  S.lists = next.lists;
+  S.mode = 'local';
 }
 const buzz = (p) => { if (S.haptics && navigator.vibrate && (!navigator.userActivation || navigator.userActivation.hasBeenActive)) navigator.vibrate(p); };
 
@@ -1179,7 +1282,7 @@ addEventListener('keydown', (e) => {
 /* ───────────── insights ───────────── */
 const insDlg = $('#insights');
 let insData = null, insRange = 14;
-try { insData = JSON.parse(localStorage.getItem('done:stats')); } catch {}
+try { insData = JSON.parse(localStorage.getItem(statsKey(activeUserId()))); } catch {}
 const pctTxt = (r) => (r === null || r === undefined ? '–' : Math.round(r * 100) + '%');
 function renderInsights() {
   const d = insData, box = $('#insBody');
@@ -1214,7 +1317,7 @@ async function openInsights() {
   try {
     if (S.queue.length) await sync();
     const r = await fetch('/api/stats', { cache: 'no-store' });
-    if (r.ok) { insData = await r.json(); localStorage.setItem('done:stats', JSON.stringify(insData)); renderInsights(); }
+    if (r.ok) { insData = await r.json(); try { localStorage.setItem(statsKey(activeUserId()), JSON.stringify(insData)); } catch {} renderInsights(); }
     else if (!insData) $('#insBody').innerHTML = '<p class="ins-empty">Insights need server storage to be set up.</p>';
   } catch { if (!insData) $('#insBody').innerHTML = '<p class="ins-empty">You’re offline. Insights will load when you’re back.</p>'; }
 }
@@ -1542,8 +1645,15 @@ $$('dialog').forEach((d) => {
 });
 
 /* ───────────── sync ───────────── */
-let flushTimer = 0, syncing = false, again = false;
-const api = (path, opt = {}) => fetch(path, { ...opt, headers: { 'Content-Type': 'application/json', ...(opt.headers || {}) } });
+let flushTimer = 0, syncing = false, again = false, switching = false;
+const api = (path, opt = {}) => {
+  const headers = { 'Content-Type': 'application/json', ...(opt.headers || {}) };
+  const token = activeToken();
+  // Prefer the per-account session header so each tab can use a different account
+  // without fighting over the shared cookie. Cookie remains a fallback for single-account / API tools.
+  if (token) headers['x-done-session'] = token;
+  return fetch(path, { ...opt, headers });
+};
 function scheduleFlush() { clearTimeout(flushTimer); flushTimer = setTimeout(sync, 250); }
 function setMode(m) { if (S.mode !== m) { S.mode = m; renderSync(); } }
 function renderSync() {
@@ -1557,43 +1667,131 @@ function renderSync() {
   }[S.mode];
   $('#syncBtn').title = txt; $('#syncBtn').setAttribute('aria-label', txt);
 }
-/* ── auth gate: sign in / create account; long-lived cookie keeps it unlocked ── */
+/* ── auth gate + account switcher ── */
 const gate = $('#gate');
 let gateMode = 'signin';
+let gateAdding = false;   // true when adding another account while already signed in
 function setGateMode(mode) {
   gateMode = mode === 'create' ? 'create' : 'signin';
   const create = gateMode === 'create';
   $$('.gate-tab', gate).forEach((t) => t.setAttribute('aria-selected', String(t.dataset.mode === gateMode)));
-  $('#gateSub').textContent = create
-    ? 'Pick a username and password. Your lists stay private to this account.'
-    : 'Sign in with your username, or leave it blank and use the shared passcode.';
-  $('#gateBtn').textContent = create ? 'Create account' : 'Sign in';
+  $('#gateSub').textContent = gateAdding
+    ? (create
+      ? 'Create another account on this device. Your other signed-in accounts stay put.'
+      : 'Add an existing account. You’ll be able to switch without signing out of the others.')
+    : (create
+      ? 'Pick a username and password. Your lists stay private to this account.'
+      : 'Sign in with your username, or leave it blank and use the shared passcode.');
+  $('#gateBtn').textContent = create ? 'Create account' : (gateAdding ? 'Add account' : 'Sign in');
   $('#gateUser').autocomplete = create ? 'username' : 'username';
   $('#gatePw').autocomplete = create ? 'new-password' : 'current-password';
   $('#gatePw').placeholder = 'Password';
   $('#gateErr').textContent = '';
   $('#gateForm').classList.remove('bad');
+  const cancel = $('#gateCancel');
+  if (cancel) cancel.hidden = !gateAdding;
 }
-function clearAccountCache() {
+function clearActiveMemory() {
   S.tasks = {};
   S.queue = [];
   S.lists = null;
-  try { localStorage.removeItem(LS); localStorage.removeItem('done:stats'); } catch {}
-  persist();
   render();
 }
-function showGate() {
-  try { localStorage.removeItem('done.auth'); } catch {}
-  document.documentElement.classList.add('needs-auth'); gate.hidden = false;
+function showGate({ add = false } = {}) {
+  gateAdding = !!add && sessionList().length > 0;
+  if (!gateAdding && !sessionList().length) {
+    try { localStorage.removeItem('done.auth'); } catch {}
+  }
+  document.documentElement.classList.add('needs-auth');
+  gate.hidden = false;
   setGateMode(gateMode || 'signin');
   setTimeout(() => ($('#gateUser').value ? $('#gatePw') : $('#gateUser')).focus(), 50);
 }
-function hideGate() { document.documentElement.classList.remove('needs-auth'); gate.hidden = true; }
+function hideGate() {
+  document.documentElement.classList.remove('needs-auth');
+  gate.hidden = true;
+  gateAdding = false;
+  const cancel = $('#gateCancel');
+  if (cancel) cancel.hidden = true;
+}
+function renderAccountSwitcher() {
+  const btn = $('#accountBtn');
+  const panel = $('#accountPanel');
+  if (!btn || !panel) return;
+  const list = sessionList();
+  const active = activeUserId();
+  btn.hidden = list.length === 0;
+  if (!list.length) { panel.hidden = true; return; }
+  const label = accountLabel(active);
+  btn.setAttribute('aria-label', `Account: ${label}. Switch accounts`);
+  btn.title = label;
+  $('#accountBtnLabel').textContent = label;
+  panel.innerHTML = '';
+  for (const a of list) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'account-item' + (a.userId === active ? ' is-active' : '');
+    b.dataset.user = a.userId;
+    b.setAttribute('role', 'menuitemradio');
+    b.setAttribute('aria-checked', String(a.userId === active));
+    b.innerHTML = `<span class="account-name">${a.label}</span>${a.userId === active ? '<span class="account-check" aria-hidden="true">✓</span>' : ''}`;
+    panel.appendChild(b);
+  }
+  const add = document.createElement('button');
+  add.type = 'button';
+  add.className = 'account-item account-add';
+  add.dataset.act = 'add';
+  add.setAttribute('role', 'menuitem');
+  add.textContent = 'Add account';
+  panel.appendChild(add);
+  const out = document.createElement('button');
+  out.type = 'button';
+  out.className = 'account-item account-out';
+  out.dataset.act = 'signout';
+  out.setAttribute('role', 'menuitem');
+  out.textContent = list.length > 1 ? `Sign out of ${accountLabel(active)}` : 'Sign out';
+  panel.appendChild(out);
+  const so = $('#setSignOut');
+  if (so) so.textContent = list.length > 1 ? `Sign out of ${accountLabel(active)}` : 'Sign out';
+}
+function closeAccountPanel() {
+  const panel = $('#accountPanel');
+  const btn = $('#accountBtn');
+  if (panel) panel.hidden = true;
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+async function switchAccount(userId) {
+  if (!userId || userId === activeUserId() || !readSessions()[userId] || switching) return;
+  switching = true;
+  closeAccountPanel();
+  try {
+    // Finish in-flight saves for the current account before swapping memory.
+    clearTimeout(flushTimer);
+    if (S.queue.length) {
+      try { await sync(); } catch {}
+    }
+    persist();
+    setActiveUser(userId);
+    adoptState(loadCache(userId));
+    try { insData = JSON.parse(localStorage.getItem(statsKey(userId))); } catch { insData = null; }
+    renderView();
+    render();
+    renderAccountSwitcher();
+    await sync();
+    toast(`Switched to ${accountLabel(userId)}`, { ms: 1400 });
+  } finally { switching = false; }
+}
 gate.addEventListener('click', (e) => {
   const tab = e.target.closest('.gate-tab');
   if (!tab) return;
   setGateMode(tab.dataset.mode);
   ($('#gateUser').value ? $('#gatePw') : $('#gateUser')).focus();
+});
+$('#gateCancel')?.addEventListener('click', () => {
+  if (!gateAdding) return;
+  $('#gatePw').value = '';
+  hideGate();
+  renderAccountSwitcher();
 });
 $('#gateForm').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -1608,12 +1806,24 @@ $('#gateForm').addEventListener('submit', async (e) => {
       : username ? { username, password } : { password };
     const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const data = await r.json().catch(() => ({}));
-    if (r.ok) {
-      try { localStorage.setItem('done.auth', data.user || '1'); } catch {}
-      clearAccountCache();
+    if (r.ok && data.user && data.token) {
+      const adding = gateAdding;
+      if (adding && S.queue.length) {
+        try { await sync(); } catch {}
+      }
+      if (adding) persist();
+      rememberAccount(data.user, data.token);
+      setActiveUser(data.user);
+      if (!adding) adoptState({});
+      else adoptState(loadCache(data.user));
       $('#gatePw').value = '';
+      $('#gateUser').value = username || '';
       hideGate();
+      renderAccountSwitcher();
+      renderView();
+      render();
       sync();
+      if (adding) toast(`Added ${accountLabel(data.user)}`, { ms: 1600 });
       return;
     }
     err.textContent = r.status === 429 ? 'Too many tries. Give it a minute.'
@@ -1622,26 +1832,76 @@ $('#gateForm').addEventListener('submit', async (e) => {
       : username || gateMode === 'create' ? 'Check your username and password.'
       : 'That’s not quite right. Try again.';
     card.classList.add('bad');
-    (username ? $('#gatePw') : $('#gatePw')).select();
+    $('#gatePw').select();
   } catch { err.textContent = 'Can’t reach the server. Check your connection.'; }
   finally { btn.disabled = false; }
 });
-async function signOut() {
-  try { await fetch('/api/login', { method: 'DELETE' }); } catch {}
-  clearAccountCache();
+async function signOutCurrent() {
+  const uid = activeUserId();
+  const others = sessionList().filter((a) => a.userId !== uid);
+  closeAccountPanel();
   try { setDlg.close(); } catch {}
+  // Clear this browser's cookie only — other devices keep their sessions.
+  try { await fetch('/api/login', { method: 'DELETE' }); } catch {}
+  if (uid) forgetAccount(uid);
+  clearActiveMemory();
+  if (others.length) {
+    setActiveUser(others[others.length - 1].userId);
+    adoptState(loadCache(activeUserId()));
+    renderAccountSwitcher();
+    renderView();
+    render();
+    sync();
+    toast(`Signed out of ${accountLabel(uid)}`, { ms: 1600 });
+    return;
+  }
+  try { sessionStorage.removeItem(ACTIVE_SS); localStorage.removeItem(LAST_LS); } catch {}
   $('#gateUser').value = '';
   $('#gatePw').value = '';
   setGateMode('signin');
+  renderAccountSwitcher();
   showGate();
 }
-$('#setSignOut').addEventListener('click', () => { signOut(); });
+$('#setSignOut').addEventListener('click', () => { signOutCurrent(); });
+$('#accountBtn')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const panel = $('#accountPanel');
+  const btn = $('#accountBtn');
+  if (!panel || !btn) return;
+  renderAccountSwitcher();
+  const open = panel.hidden;
+  panel.hidden = !open;
+  btn.setAttribute('aria-expanded', String(open));
+});
+$('#accountPanel')?.addEventListener('click', (e) => {
+  const item = e.target.closest('[data-user], [data-act]');
+  if (!item) return;
+  if (item.dataset.act === 'add') {
+    closeAccountPanel();
+    gateMode = 'signin';
+    showGate({ add: true });
+    return;
+  }
+  if (item.dataset.act === 'signout') { signOutCurrent(); return; }
+  if (item.dataset.user) switchAccount(item.dataset.user);
+});
+document.addEventListener('click', (e) => {
+  if (e.target.closest('#accountBtn, #accountPanel')) return;
+  closeAccountPanel();
+});
 async function sync() {
+  if (switching) return;
   if (syncing) { again = true; return; }
   if (!navigator.onLine) return setMode('offline');
+  if (!activeUserId() || !activeToken()) {
+    if (!sessionList().length) showGate();
+    return;
+  }
+  const syncUser = activeUserId();
   syncing = true;
   try {
     while (S.queue.length) {
+      if (activeUserId() !== syncUser) return; // account switched mid-flush
       const q = S.queue[0];
       const r = q.t === 'put' ? await api('/api/tasks', { method: 'POST', body: JSON.stringify(q.task) })
         : q.t === 'list' ? await api('/api/lists?id=' + encodeURIComponent(q.id), { method: 'PATCH', body: JSON.stringify({ name: q.name, color: q.color }) })
@@ -1649,17 +1909,38 @@ async function sync() {
         : q.t === 'dellist' ? await api('/api/lists?id=' + encodeURIComponent(q.id), { method: 'DELETE' })
         : q.t === 'order' ? await api('/api/lists', { method: 'PUT', body: JSON.stringify({ order: q.order }) })
         : await api('/api/tasks?id=' + encodeURIComponent(q.id), { method: 'DELETE' });
-      if (r.status === 401) { showGate(); return; }
+      if (r.status === 401) {
+        forgetAccount(syncUser);
+        if (sessionList().length) { await switchAccount(sessionList()[0].userId); }
+        else showGate();
+        return;
+      }
       if (r.status === 503) return setMode('local');
+      if (r.status === 409 && q.t === 'put') {
+        // Another device saved a newer revision of this task — adopt it and drop the stale write.
+        const body = await r.json().catch(() => ({}));
+        if (body.task && body.task.id) {
+          S.tasks[body.task.id] = migratePriority({ x: { ...body.task, date: body.task.date || null } }).x;
+        }
+        S.queue.shift(); persist(); render();
+        continue;
+      }
       if (r.status === 409 || r.status === 429 || r.status >= 500) { setTimeout(sync, 2500); throw new Error('retry'); }
       if (!r.ok && r.status !== 404) console.warn('dropping bad write', await r.text());
       S.queue.shift(); persist();
     }
+    if (activeUserId() !== syncUser) return;
     const r = await api('/api/tasks');
-    if (r.status === 401) { showGate(); return; }
+    if (r.status === 401) {
+      forgetAccount(syncUser);
+      if (sessionList().length) { await switchAccount(sessionList()[0].userId); }
+      else showGate();
+      return;
+    }
     if (r.status === 503) return setMode('local');
     if (!r.ok) throw new Error('server');
     const { tasks, lists: serverLists } = await r.json();
+    if (activeUserId() !== syncUser) return;
     const LIST_OPS = ['list', 'newlist', 'dellist', 'order'];
     if (Array.isArray(serverLists) && serverLists.length && !S.queue.some((q) => LIST_OPS.includes(q.t))) S.lists = serverLists.map(({ id, name, color, order }) => ({ id, name, color, order }));
     const pending = new Set(S.queue.filter((q) => !LIST_OPS.includes(q.t)).map((q) => (q.t === 'put' ? q.task.id : q.id)));
@@ -1670,11 +1951,12 @@ async function sync() {
       S.tasks[t.id] = migratePriority({ x: { ...t, date: t.date || null } }).x;
     }
     for (const id of Object.keys(S.tasks)) if (!seen.has(id) && !pending.has(id)) delete S.tasks[id];
-    persist(); setMode('sync'); render();
+    persist(); setMode('sync'); render(); renderAccountSwitcher();
   } catch { setMode('offline'); }
   finally { syncing = false; if (again) { again = false; scheduleFlush(); } }
 }
-setInterval(() => { if (!document.hidden) sync(); }, 15000);
+// Shared accounts (e.g. wedding checklist) pick up other devices' edits about every 10s while visible.
+setInterval(() => { if (!document.hidden) sync(); }, 10000);
 addEventListener('focus', sync);
 addEventListener('online', sync);
 addEventListener('offline', () => setMode('offline'));
@@ -1838,10 +2120,44 @@ document.addEventListener('focusout', () => setTimeout(fitViewport, 60));
 /* ───────────── boot ───────────── */
 renderView();
 render();
+renderAccountSwitcher();
 (async () => {
   const params = new URLSearchParams(location.search);
   if (params.has('key')) { params.delete('key'); history.replaceState(null, '', location.pathname + (params.toString() ? '?' + params : '') + location.hash); }   // legacy setup links: ignored
-  sync();
+
+  // Upgrade path: cookie-only session (pre-multi-account) → store a device token so the
+  // user stays signed in, and move done:v1 cache into done:v1:<userId>.
+  if (!sessionList().length) {
+    try {
+      const r = await fetch('/api/login');
+      if (r.ok) {
+        const data = await r.json().catch(() => ({}));
+        if (data.user && data.token) {
+          let legacyRaw = null;
+          try { legacyRaw = localStorage.getItem(LS_LEGACY); } catch {}
+          rememberAccount(data.user, data.token);
+          setActiveUser(data.user);
+          if (legacyRaw) {
+            try {
+              if (!localStorage.getItem(cacheKey(data.user))) localStorage.setItem(cacheKey(data.user), legacyRaw);
+              localStorage.removeItem(LS_LEGACY);
+            } catch {}
+          }
+          adoptState(loadCache(data.user));
+          renderView();
+          render();
+        }
+      }
+    } catch {}
+  }
+
+  if (!sessionList().length) showGate();
+  else {
+    hideGate();
+    renderAccountSwitcher();
+    sync();
+  }
+
   const p2 = new URLSearchParams(location.search);
   if (p2.has('capture') || p2.has('new')) {
     p2.delete('capture'); p2.delete('new');
@@ -1851,4 +2167,4 @@ render();
 })();
 setInterval(() => { if (renderedDay !== nyToday()) { renderedDay = nyToday(); render(); } }, 60000);
 if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
-window.__done = { S, render, openCapture, quickAdd };
+window.__done = { S, render, openCapture, quickAdd, sessionList, activeUserId, switchAccount };

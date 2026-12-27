@@ -21,10 +21,23 @@ function eq(a, b) { return crypto.timingSafeEqual(sha(a), sha(b)); }
 const passwordOk = (p) => eq(String(p == null ? '' : p).trim().toLowerCase(), PASSWORD());
 
 function passcodeFrom(req) {
+  // Only the dedicated header (and Bearer when it is the APP_PASSCODE) open the legacy store.
+  // Session tokens use x-done-session (or a Bearer that looks like a signed v2 token).
   const h = req.headers['x-passcode'];
   if (h) return String(h);
   const a = req.headers.authorization || '';
-  return a.replace(/^Bearer\s+/i, '');
+  const bearer = a.replace(/^Bearer\s+/i, '');
+  if (bearer && passwordOk(bearer)) return bearer;
+  return '';
+}
+function sessionTokenFrom(req) {
+  const h = req.headers['x-done-session'];
+  if (h) return String(h).trim();
+  const a = req.headers.authorization || '';
+  const bearer = a.replace(/^Bearer\s+/i, '').trim();
+  // A v2 session token is "base64url.hmacHex" — never treat a raw passcode as a session.
+  if (bearer && bearer.includes('.') && !passwordOk(bearer)) return bearer;
+  return '';
 }
 function cookieFrom(req) {
   const m = String(req.headers.cookie || '').match(new RegExp('(?:^|;\\s*)' + COOKIE + '=([^;]+)'));
@@ -63,18 +76,30 @@ function parseSessionCookie(raw) {
   } catch { return null; }
 }
 
-/** @returns {{ userId: string } | null} */
+/**
+ * Resolve the caller. Order:
+ *  1) x-passcode / Bearer APP_PASSCODE → always legacy (scheduled jobs, assistants)
+ *  2) x-done-session (or Bearer session token) → that account (multi-account / multi-device)
+ *  3) done_auth cookie → active cookie session
+ * Sessions are HMAC-signed and not stored server-side, so many devices can stay signed
+ * into the same account; clearing a cookie/token on one device never revokes the others.
+ * @returns {{ userId: string } | null}
+ */
 function session(req) {
-  const h = passcodeFrom(req);
-  if (h && passwordOk(h)) return { userId: LEGACY_USER };
+  const pass = passcodeFrom(req);
+  if (pass && passwordOk(pass)) return { userId: LEGACY_USER };
+  const fromHeader = parseSessionCookie(sessionTokenFrom(req));
+  if (fromHeader) return fromHeader;
   return parseSessionCookie(cookieFrom(req));
 }
 function authed(req) { return !!session(req); }
 function setAuthCookie(res, userId = LEGACY_USER, req) {
   const token = signSession(userId);
   res.setHeader('Set-Cookie', `${COOKIE}=${encodeURIComponent(token)}; ${cookieAttrs(req, 31536000)}`);
+  return token;
 }
 function clearAuthCookie(res, req) {
+  // Device-local only: there is no server session list to revoke.
   res.setHeader('Set-Cookie', `${COOKIE}=; ${cookieAttrs(req, 0)}`);
 }
 
@@ -411,7 +436,7 @@ async function authenticateUser(username, password) {
 
 function cors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', 'content-type, x-passcode, authorization, x-done-today');
+  res.setHeader('Access-Control-Allow-Headers', 'content-type, x-passcode, authorization, x-done-today, x-done-session');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Cache-Control', 'no-store');
 }
@@ -430,7 +455,8 @@ function readBody(req) {
 
 module.exports = {
   parsePriority, DEFAULT_LISTS, STARTER_LISTS, MAX_LISTS, HEX, SLUG, cleanName, slugify, uniqueSlug,
-  listSettings, publicLists, parseList, passwordOk, setAuthCookie, clearAuthCookie, nyDate, dayDiff, dateOrNull,
-  normalize, authed, session, LEGACY_USER, configured, load, mutate, cors, json, readBody, parseDate, dayKey, calendarToday, UUID,
+  listSettings, publicLists, parseList, passwordOk, setAuthCookie, clearAuthCookie, signSession, parseSessionCookie,
+  nyDate, dayDiff, dateOrNull,
+  normalize, authed, session, LEGACY_USER, COOKIE, configured, load, mutate, cors, json, readBody, parseDate, dayKey, calendarToday, UUID,
   createAccount, authenticateUser, validateUsername, validatePassword, normalizeUsername,
 };

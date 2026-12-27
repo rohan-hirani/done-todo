@@ -87,7 +87,11 @@ module.exports = async (req, res) => {
         }
         const old = data.tasks[tid];
         if (data.deleted[tid] && data.deleted[tid] >= stamp) return { skip: true, value: null };
-        if (old && old.updated_at > stamp) { created = false; return { skip: true, value: old }; }
+        // Stale write: another device saved a newer revision — tell the client to resync
+        // instead of silently dropping the update (lost-update under concurrent editors).
+        if (old && old.updated_at > stamp) {
+          const err = new Error('conflict'); err.status = 409; err.task = old; throw err;
+        }
         created = !old;
         delete data.deleted[tid];
         const wasDone = !!(old && old.done);
@@ -150,6 +154,7 @@ module.exports = async (req, res) => {
     }
     return json(res, 405, { error: 'method not allowed' });
   } catch (e) {
-    return json(res, e.status === 409 ? 409 : 400, { error: e.message });
+    if (e.status === 409) return json(res, 409, { error: e.message || 'conflict', task: e.task || null });
+    return json(res, 400, { error: e.message });
   }
 };
