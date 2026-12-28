@@ -421,14 +421,14 @@ async function main() {
     ok('device session list is not stored on shared account');
 
     // Client guards: serverRev coalescing, field merge, session-removed before token check
-    const appJs = await req('GET', '/app.js?v=21');
+    const appJs = await req('GET', '/app.js?v=22');
     assert(/prio-btn/.test(appJs.raw), 'prio-btn missing from app.js');
     assert(/ICON_FLAG|flag-cloth/.test(appJs.raw), 'Outlook flag icon missing from app.js');
     assert(/nextPriorityPosition/.test(appJs.raw) && /togglePin/.test(appJs.raw), 'priority position helper missing');
     assert(/setTaskRepeat|repeatLabel/.test(appJs.raw), 'repeat client helpers missing');
     assert(/menuRepeat|data-repeat/.test(appJs.raw), 'repeat menu wiring missing');
     assert(/if \(high\) patch\.position = nextPriorityPosition/.test(appJs.raw), 'togglePin must set position when flagging on');
-    assert(/signOutCurrent|rememberAccount|switchAccount|SESSIONS_KEY|pinTabUser|stillThisAccount|handleAuthLoss|toastEpoch|prev_updated_at|serverRev|mergeLocalOntoServer|noteServerRev/.test(appJs.raw), 'multi-account safety helpers missing');
+    assert(/signOutCurrent|rememberAccount|switchAccount|SESSIONS_KEY|pinTabUser|stillThisAccount|handleAuthLoss|toastEpoch|prev_updated_at|serverRev|mergeLocalOntoServer|noteServerRev|fillAccountMenu|setAccounts/.test(appJs.raw), 'multi-account safety helpers missing');
     assert(/accountSwitchLock/.test(appJs.raw) && !/if \(switching\) return/.test(appJs.raw), 'switch must not block sync with switching flag');
     assert(/x-done-session/.test(appJs.raw), 'client must send x-done-session');
     assert(/__doneAuthHeaders/.test(appJs.raw), 'auth headers export for stats/voice missing');
@@ -436,6 +436,7 @@ async function main() {
     assert(/create:\s*true/.test(appJs.raw), 'create account client path missing');
     assert(/if \(again\) \{ again = false; scheduleFlush\(\); \}/.test(appJs.raw), 'sync finally must reschedule even after account change');
     assert(!/wedding/i.test(appJs.raw), 'app.js must not reference wedding');
+    assert(!/#listsBtn/.test(appJs.raw), 'desktop lists pencil button must be removed');
     const voiceJs = await req('GET', '/voice.js');
     assert(/__doneAuthHeaders|sessionHeaders/.test(voiceJs.raw), 'voice.js must send session token');
     const makeLiSrc = (appJs.raw.match(/function makeLi\([\s\S]*?^}/m) || [''])[0];
@@ -444,12 +445,15 @@ async function main() {
     const html = await req('GET', '/');
     assert(/menuRepeat/.test(html.raw) && /menuDows/.test(html.raw) && /data-repeat="weekly"/.test(html.raw), 'repeat menu markup missing');
     assert(/accountBtn/.test(html.raw) && /accountPanel/.test(html.raw) && /gateCancel/.test(html.raw), 'account switcher markup missing');
-    const css = await req('GET', '/styles.css?v=21');
+    assert(/accountsSec/.test(html.raw) && /setAccounts/.test(html.raw), 'Settings Accounts section missing');
+    assert(/id="settingsBtn"/.test(html.raw) && !/id="listsBtn"/.test(html.raw), 'header must have one settings gear, no lists pencil');
+    assert(/id="stripEdit"[\s\S]*Settings/.test(html.raw), 'mobile strip must say Settings');
+    const css = await req('GET', '/styles.css?v=22');
     assert(/\.prio-btn/.test(css.raw) && /flag-cloth/.test(css.raw), 'prio-btn flag styles missing');
     assert(/menu-repeat|repeat-tag/.test(css.raw), 'repeat styles missing');
-    assert(/account-btn|account-panel/.test(css.raw), 'account switcher styles missing');
+    assert(/account-btn|account-panel|set-accounts/.test(css.raw), 'account switcher styles missing');
     assert(/\.more\{[^}]*position:\s*absolute/.test(css.raw.replace(/\s+/g, ' ')), '⋯ should be absolutely positioned to reclaim title width');
-    ok('UI markup for gate, switcher, priority flag, and repeat menu');
+    ok('UI markup for gate, switcher, settings gear, and Accounts section');
 
     console.log('\nAll checks passed (' + results.length + ')');
   } catch (e) {

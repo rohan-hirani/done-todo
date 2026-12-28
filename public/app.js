@@ -1762,16 +1762,24 @@ board.addEventListener('click', (e) => {
 }
 
 const setDlg = $('#settings');
-function openSettings(focusLists) { Object.assign(ed, { rename: null, color: null, del: null, adding: false, err: '' }); renderListSettings(true); $('#setSound').checked = !S.muted; $('#setHaptics').checked = S.haptics; $('#setVoice').checked = S.voiceFirst; setDlg.showModal(); }
-$('#settingsBtn').addEventListener('click', () => openSettings(false));
-function openListsEditor() {
-  openSettings(true);
-  setDlg.scrollTop = 0;
-  const sec = $('#listsSec'); sec.classList.remove('flash'); void sec.offsetWidth; sec.classList.add('flash');
-  buzz(6);
+function openSettings(focusLists) {
+  Object.assign(ed, { rename: null, color: null, del: null, adding: false, err: '' });
+  renderAccountSwitcher();
+  renderListSettings(true);
+  $('#setSound').checked = !S.muted;
+  $('#setHaptics').checked = S.haptics;
+  $('#setVoice').checked = S.voiceFirst;
+  setDlg.showModal();
+  if (focusLists) {
+    setDlg.scrollTop = 0;
+    const sec = $('#listsSec');
+    if (sec) { sec.classList.remove('flash'); void sec.offsetWidth; sec.classList.add('flash'); }
+    buzz(6);
+  }
 }
-$('#stripEdit').addEventListener('click', openListsEditor);
-$('#listsBtn').addEventListener('click', openListsEditor);
+$('#settingsBtn').addEventListener('click', () => openSettings(false));
+// Mobile strip: same Settings entry (gear) — lists remain editable inside the dialog.
+$('#stripEdit')?.addEventListener('click', () => openSettings(true));
 $('#setSound').addEventListener('change', (e) => { S.muted = !e.target.checked; persist(); if (!S.muted) sfx.pop(false); });
 $('#setHaptics').addEventListener('change', (e) => { S.haptics = e.target.checked; persist(); buzz(15); });
 $('#setVoice').addEventListener('change', (e) => { S.voiceFirst = e.target.checked; persist(); });
@@ -1851,45 +1859,95 @@ function hideGate() {
   const cancel = $('#gateCancel');
   if (cancel) cancel.hidden = true;
 }
-function renderAccountSwitcher() {
-  const btn = $('#accountBtn');
-  const panel = $('#accountPanel');
-  if (!btn || !panel) return;
+function fillAccountMenu(container, { menu = false } = {}) {
+  if (!container) return;
   const list = sessionList();
   const active = tabUserId;
-  btn.hidden = !active || list.length === 0;
-  if (!list.length || !active) { panel.hidden = true; return; }
-  const label = accountLabel(active);
-  btn.setAttribute('aria-label', `Account: ${label}. Switch accounts`);
-  btn.title = label;
-  $('#accountBtnLabel').textContent = label;
-  panel.innerHTML = '';
+  container.innerHTML = '';
+  if (!list.length) {
+    const empty = document.createElement(menu ? 'button' : 'p');
+    if (menu) {
+      empty.type = 'button';
+      empty.className = 'account-item account-add';
+      empty.dataset.act = 'add';
+      empty.setAttribute('role', 'menuitem');
+      empty.textContent = 'Add account';
+    } else {
+      empty.className = 'set-accounts-empty';
+      empty.textContent = 'No accounts on this device yet.';
+    }
+    container.appendChild(empty);
+    if (!menu) {
+      const add = document.createElement('button');
+      add.type = 'button';
+      add.className = 'account-item account-add set-account-add';
+      add.dataset.act = 'add';
+      add.textContent = 'Add account';
+      container.appendChild(add);
+    }
+    return;
+  }
   for (const a of list) {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'account-item' + (a.userId === active ? ' is-active' : '');
     b.dataset.user = a.userId;
-    b.setAttribute('role', 'menuitemradio');
-    b.setAttribute('aria-checked', String(a.userId === active));
-    b.innerHTML = `<span class="account-name">${a.label}</span>${a.userId === active ? '<span class="account-check" aria-hidden="true">✓</span>' : ''}`;
-    panel.appendChild(b);
+    if (menu) {
+      b.setAttribute('role', 'menuitemradio');
+      b.setAttribute('aria-checked', String(a.userId === active));
+    } else {
+      b.setAttribute('role', 'listitem');
+      b.setAttribute('aria-current', a.userId === active ? 'true' : 'false');
+    }
+    const who = a.userId === active ? `${a.label} (current)` : `Switch to ${a.label}`;
+    b.setAttribute('aria-label', who);
+    b.innerHTML = `<span class="account-name">${escHtml(a.label)}</span>${a.userId === active ? '<span class="account-check" aria-hidden="true">✓</span>' : ''}`;
+    container.appendChild(b);
   }
   const add = document.createElement('button');
   add.type = 'button';
-  add.className = 'account-item account-add';
+  add.className = 'account-item account-add' + (menu ? '' : ' set-account-add');
   add.dataset.act = 'add';
-  add.setAttribute('role', 'menuitem');
+  if (menu) add.setAttribute('role', 'menuitem');
   add.textContent = 'Add account';
-  panel.appendChild(add);
-  const out = document.createElement('button');
-  out.type = 'button';
-  out.className = 'account-item account-out';
-  out.dataset.act = 'signout';
-  out.setAttribute('role', 'menuitem');
-  out.textContent = list.length > 1 ? `Sign out of ${accountLabel(active)}` : 'Sign out';
-  panel.appendChild(out);
+  container.appendChild(add);
+  if (menu) {
+    const out = document.createElement('button');
+    out.type = 'button';
+    out.className = 'account-item account-out';
+    out.dataset.act = 'signout';
+    out.setAttribute('role', 'menuitem');
+    out.textContent = list.length > 1 ? `Sign out of ${accountLabel(active)}` : 'Sign out';
+    container.appendChild(out);
+  }
+}
+function renderAccountSwitcher() {
+  const btn = $('#accountBtn');
+  const panel = $('#accountPanel');
+  if (!btn || !panel) return;
+  const list = sessionList();
+  let active = tabUserId;
+  // If sessions exist but this tab lost its pin (e.g. mid-upgrade), re-pin so the chip appears.
+  if (!active && list.length) {
+    pinTabUser(list[list.length - 1].userId);
+    active = tabUserId;
+  }
+  // Visible for every signed-in device session — including a single account upgraded from a cookie.
+  const show = list.length > 0;
+  btn.hidden = !show;
+  if (!show) { panel.hidden = true; }
+  else {
+    const label = accountLabel(active || list[0].userId);
+    btn.setAttribute('aria-label', `Account: ${label}. Switch accounts`);
+    btn.title = label;
+    $('#accountBtnLabel').textContent = label;
+    fillAccountMenu(panel, { menu: true });
+  }
+  fillAccountMenu($('#setAccounts'), { menu: false });
   const so = $('#setSignOut');
   if (so) so.textContent = list.length > 1 ? `Sign out of ${accountLabel(active)}` : 'Sign out';
+  const sec = $('#accountsSec');
+  if (sec) sec.hidden = !show;
 }
 function closeAccountPanel() {
   const panel = $('#accountPanel');
@@ -2025,17 +2083,33 @@ $('#accountBtn')?.addEventListener('click', (e) => {
   panel.hidden = !open;
   btn.setAttribute('aria-expanded', String(open));
 });
-$('#accountPanel')?.addEventListener('click', (e) => {
-  const item = e.target.closest('[data-user], [data-act]');
+async function onAccountMenuAction(item, { fromSettings = false } = {}) {
   if (!item) return;
   if (item.dataset.act === 'add') {
     closeAccountPanel();
+    if (fromSettings) try { setDlg.close(); } catch {}
     gateMode = 'signin';
     showGate({ add: true });
     return;
   }
-  if (item.dataset.act === 'signout') { signOutCurrent(); return; }
-  if (item.dataset.user) switchAccount(item.dataset.user);
+  if (item.dataset.act === 'signout') {
+    if (fromSettings) try { setDlg.close(); } catch {}
+    await signOutCurrent();
+    return;
+  }
+  if (item.dataset.user) {
+    closeAccountPanel();
+    if (fromSettings) try { setDlg.close(); } catch {}
+    await switchAccount(item.dataset.user);
+  }
+}
+$('#accountPanel')?.addEventListener('click', (e) => {
+  const item = e.target.closest('[data-user], [data-act]');
+  if (item) onAccountMenuAction(item);
+});
+$('#setAccounts')?.addEventListener('click', (e) => {
+  const item = e.target.closest('[data-user], [data-act]');
+  if (item) onAccountMenuAction(item, { fromSettings: true });
 });
 document.addEventListener('click', (e) => {
   if (e.target.closest('#accountBtn, #accountPanel')) return;

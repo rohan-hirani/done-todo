@@ -20,10 +20,10 @@ button:focus-visible,input:focus-visible,.title:focus-visible,.check:focus-visib
 /* header */
 .top{display:flex;align-items:center;gap:14px;padding:calc(env(safe-area-inset-top) + 12px) max(16px,env(safe-area-inset-left)) 8px max(16px,env(safe-area-inset-left))}
 .brand{display:flex;align-items:center;gap:10px;margin-right:auto;min-width:0}
-.account-wrap{position:relative;margin-left:2px}
-.account-btn{display:inline-flex;align-items:center;gap:4px;max-width:9.5em;padding:6px 10px;border:0;border-radius:999px;background:var(--hover);color:var(--ink);font:inherit;font-size:13px;font-weight:700;cursor:pointer;touch-action:manipulation}
+.account-wrap{position:relative;margin-left:4px;flex:none;max-width:min(11em,42vw);z-index:5}
+.account-btn{display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:6px 11px;border:0;border-radius:999px;background:var(--surface);color:var(--ink);font:inherit;font-size:13px;font-weight:700;cursor:pointer;touch-action:manipulation;box-shadow:var(--shadow),0 0 0 1px var(--line)}
 .account-btn[hidden]{display:none!important}
-.account-btn:hover,.account-btn[aria-expanded=true]{background:var(--line)}
+.account-btn:hover,.account-btn[aria-expanded=true]{background:var(--hover)}
 .account-btn-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .account-caret{width:12px;height:12px;flex:none;opacity:.7}
 .account-panel{position:absolute;top:calc(100% + 6px);left:0;z-index:40;min-width:200px;max-width:min(280px,calc(100vw - 24px));padding:6px;border-radius:14px;background:var(--surface);box-shadow:var(--shadow),0 0 0 1px var(--line);display:flex;flex-direction:column;gap:2px}
@@ -635,6 +635,11 @@ body.sorting-touch .board{scroll-snap-type:none}
 .le-sec{margin:2px 0 6px;padding-bottom:14px;border-bottom:1px solid var(--line)}
 .le-sec h3{margin:6px 0 2px;font-size:17px;font-weight:800;letter-spacing:-.01em}
 .le-sec .le-help{margin:0 0 10px;font-size:13.5px;line-height:1.4}
+.set-accounts{display:flex;flex-direction:column;gap:2px;padding:4px;border-radius:14px;background:var(--hover)}
+.set-accounts .account-item{background:var(--surface);border-radius:10px;box-shadow:0 0 0 1px var(--line)}
+.set-accounts .account-item.is-active{box-shadow:0 0 0 2px color-mix(in srgb,var(--blue) 45%,transparent)}
+.set-accounts .account-add,.set-accounts .set-account-add{margin-top:4px;color:var(--blue);font-weight:750;background:transparent;box-shadow:none}
+.set-accounts-empty{margin:4px 8px 8px;font-size:13.5px;color:var(--muted);font-weight:600}
 .le-sec.flash .le-rows{animation:leFlash 1.1s var(--ease)}
 @keyframes leFlash{0%,45%{box-shadow:0 0 0 3px color-mix(in srgb,var(--blue) 35%,transparent);border-radius:16px}100%{box-shadow:0 0 0 3px transparent;border-radius:16px}}
 .le-rows{display:grid;grid-template-columns:minmax(0,1fr);gap:6px}
